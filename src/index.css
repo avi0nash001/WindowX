@@ -17,8 +17,9 @@
     font-family: var(--font-display);
   }
 
-  code, pre, .font-mono {
+  .font-mono, code, pre {
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
   }
 }
 

@@ -168,11 +168,11 @@ export const ResultsPage: React.FC<ResultsPageProps> = ({ engine, onRunToEnd }) 
       tooltip: 'When an ACK is lost, the sender retries safely and the receiver ignores duplicate storage.',
     },
     {
-      label: 'Undelivered Messages',
-      fifoVal: String(fifo.undeliveredMessages),
-      wwVal: String(ww.undeliveredMessages),
+      label: 'Delivered & Undelivered Messages',
+      fifoVal: `${fifo.totalMessages - fifo.undeliveredMessages} del · ${fifo.undeliveredMessages} undel`,
+      wwVal: `${ww.totalMessages - ww.undeliveredMessages} del · ${ww.undeliveredMessages} undel`,
       note: `Out of ${ww.totalMessages} generated or manually injected messages`,
-      tooltip: 'Includes queued, partial, expired L1, or superseded messages at current timestamp.',
+      tooltip: 'Delivered counts ACK-verified messages; undelivered includes queued, partial, expired L1, or superseded messages.',
     },
     {
       label: 'Estimated Energy Consumption (Analytical)',

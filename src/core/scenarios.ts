@@ -1,44 +1,199 @@
+import { encodeTextPayload } from './packet';
 import {
-  encodeCompactL0Payload,
-  encodeSosLocationPayload,
-  encodeTextPayload,
-} from './packet';
-import { SeededRandom } from './prng';
-import { DEFAULT_SCORING_WEIGHTS } from './schedulers';
-import {
-  DEFAULT_PROTOTYPE_THRESHOLDS,
-  SensorIntelligenceTracker,
-} from './sensorIntelligence';
-import {
-  GeneratedEnvironment,
+  EnvironmentEvent,
+  FloodThresholdsConfig,
   GeneratedMessageBlueprint,
   MessageLayer,
-  NetworkWindow,
   PacketCategory,
   RetryProfile,
   ScenarioType,
   SensorClassification,
   SensorReading,
   SimulationConfig,
-  SosMetadata,
 } from './types';
 
-export function createDefaultConfig(scenario: ScenarioType = ScenarioType.FLOOD): SimulationConfig {
+export const DEFAULT_FLOOD_THRESHOLDS: FloodThresholdsConfig = {
+  dangerLevelM: 3.0,
+  warningLevelM: 2.3,
+  criticalRiseRateMPerMin: 0.35,
+  warningRiseRateMPerMin: 0.16,
+  spikeJumpDeltaM: 1.4,
+  faultOutlierM: 9.0,
+  expiryMinutes: 15,
+};
+
+export type Phase1PresetId =
+  | 'STANDARD_STORM'
+  | 'FLASH_FLOOD'
+  | 'CRITICAL_SOS'
+  | 'SEVERE_BLACKOUT';
+
+export interface Phase1PresetSpec {
+  id: Phase1PresetId;
+  label: string;
+  description: string;
+  scenario: ScenarioType;
+  patch: Partial<SimulationConfig>;
+}
+
+export const PHASE1_PRESETS: Phase1PresetSpec[] = [
+  {
+    id: 'STANDARD_STORM',
+    label: 'Monsoon Flood Surge',
+    description: 'Heavy L2 historical backlog followed by sudden river level rise during brief 2-4s windows.',
+    scenario: ScenarioType.FLOOD,
+    patch: {
+      scenario: ScenarioType.FLOOD,
+      packetLossRate: 0.1,
+      ackLossRate: 0.08,
+      minWindowSec: 2,
+      maxWindowSec: 4,
+      linkBitrateBps: 4800,
+      seed: 1042,
+      retryProfile: RetryProfile.ADAPTIVE,
+    },
+  },
+  {
+    id: 'FLASH_FLOOD',
+    label: 'Flash Flood & Sensor Fault',
+    description: 'Rapid channel spike with an injected ultrasonic fault outlier and constrained bandwidth.',
+    scenario: ScenarioType.FLOOD,
+    patch: {
+      scenario: ScenarioType.FLOOD,
+      packetLossRate: 0.18,
+      ackLossRate: 0.12,
+      minWindowSec: 1,
+      maxWindowSec: 3,
+      linkBitrateBps: 2400,
+      seed: 2088,
+      retryProfile: RetryProfile.EMERGENCY,
+    },
+  },
+  {
+    id: 'CRITICAL_SOS',
+    label: 'Backcountry Human SOS',
+    description: 'Manual SOS distress beacon trapped behind archived telemetry logs during intermittent satellite passes.',
+    scenario: ScenarioType.HUMAN_SOS,
+    patch: {
+      scenario: ScenarioType.HUMAN_SOS,
+      packetLossRate: 0.12,
+      ackLossRate: 0.1,
+      minWindowSec: 2,
+      maxWindowSec: 4,
+      linkBitrateBps: 3600,
+      seed: 3115,
+      retryProfile: RetryProfile.ADAPTIVE,
+    },
+  },
+  {
+    id: 'SEVERE_BLACKOUT',
+    label: 'Severe Link Blackout',
+    description: 'High packet drop (25%) and short 1-2s connectivity windows stressing L0 emergency deadlines.',
+    scenario: ScenarioType.HUMAN_SOS,
+    patch: {
+      scenario: ScenarioType.HUMAN_SOS,
+      packetLossRate: 0.25,
+      ackLossRate: 0.2,
+      minWindowSec: 1,
+      maxWindowSec: 2,
+      linkBitrateBps: 2400,
+      seed: 4099,
+      retryProfile: RetryProfile.EMERGENCY,
+    },
+  },
+];
+
+export function createDefaultConfig(scenario: ScenarioType): SimulationConfig {
   return {
     scenario,
-    seed: 202604,
-    durationTicks: 600, // 60.0 seconds at 100ms ticks
+    durationTicks: 320,
     tickMs: 100,
-    packetLossRate: 0.08,
+    packetLossRate: 0.1,
     ackLossRate: 0.08,
-    linkBitrateBps: 1200,
-    retryProfile: RetryProfile.ADAPTIVE,
     windowMode: 'AUTO_SEEDED',
     minWindowSec: 2,
-    maxWindowSec: 5,
-    initialBatteryPct: 82,
-    weights: { ...DEFAULT_SCORING_WEIGHTS },
-    thresholds: { ...DEFAULT_PROTOTYPE_THRESHOLDS },
+    maxWindowSec: 4,
+    retryProfile: RetryProfile.ADAPTIVE,
+    linkBitrateBps: 4800,
+    seed: 1042,
+    batteryPct: 86,
+    thresholds: { ...DEFAULT_FLOOD_THRESHOLDS },
+  };
+}
+
+export function buildFloodEmergencyMessage(params: {
+  messageId: number;
+  deviceId: number;
+  createdAtTick: number;
+  waterLevelM: number;
+  riseRateMPerMin: number;
+  reason: string;
+}): GeneratedMessageBlueprint {
+  const payloadBytes = new Uint8Array(10);
+  const view = new DataView(payloadBytes.buffer);
+  payloadBytes[0] = 0xa0;
+  payloadBytes[1] = 1;
+  view.setUint16(2, Math.max(0, Math.round(params.waterLevelM * 100)), false);
+  view.setInt16(
+    4,
+    Math.max(-32000, Math.min(32000, Math.round(params.riseRateMPerMin * 100))),
+    false
+  );
+  view.setUint32(6, params.deviceId, false);
+
+  return {
+    messageId: params.messageId,
+    deviceId: params.deviceId,
+    layer: MessageLayer.L0,
+    category: PacketCategory.FLOOD_ALERT,
+    signalType: `flood_critical_dev_${params.deviceId}`,
+    createdAtTick: params.createdAtTick,
+    deadlineTick: params.createdAtTick + 85,
+    lifetimeTicks: 150,
+    severityNorm: 1.0,
+    urgencyNorm: 1.0,
+    sensorValue: params.waterLevelM,
+    rateOfChange: params.riseRateMPerMin,
+    summary: `L0 Critical Flood Alert · ${params.waterLevelM.toFixed(2)}m (+${params.riseRateMPerMin.toFixed(2)}m/min)`,
+    classification: SensorClassification.CRITICAL_SPIKE,
+    classificationReason: params.reason,
+    payloadBytes,
+  };
+}
+
+export function buildHumanSosMessage(params: {
+  messageId: number;
+  deviceId: number;
+  createdAtTick: number;
+  heartRateBpm: number;
+  batteryPct: number;
+  reason: string;
+}): GeneratedMessageBlueprint {
+  const payloadBytes = new Uint8Array(10);
+  const view = new DataView(payloadBytes.buffer);
+  payloadBytes[0] = 0xa0;
+  payloadBytes[1] = 4;
+  view.setUint16(2, Math.max(0, Math.round(params.heartRateBpm)), false);
+  view.setUint16(4, Math.max(0, Math.round(params.batteryPct)), false);
+  view.setUint32(6, params.deviceId, false);
+
+  return {
+    messageId: params.messageId,
+    deviceId: params.deviceId,
+    layer: MessageLayer.L0,
+    category: PacketCategory.SOS_ALERT,
+    signalType: `human_sos_dev_${params.deviceId}`,
+    createdAtTick: params.createdAtTick,
+    deadlineTick: params.createdAtTick + 80,
+    lifetimeTicks: 150,
+    severityNorm: 1.0,
+    urgencyNorm: 1.0,
+    sensorValue: params.heartRateBpm,
+    rateOfChange: 0,
+    summary: `L0 Human SOS Beacon · HR ${Math.round(params.heartRateBpm)} bpm · Bat ${Math.round(params.batteryPct)}%`,
+    classification: SensorClassification.SOS_EVENT,
+    classificationReason: params.reason,
+    payloadBytes,
   };
 }
 
@@ -49,537 +204,280 @@ export function buildHistoricalBatchMessage(params: {
   recordCount: number;
   scenario: ScenarioType;
 }): GeneratedMessageBlueprint {
-  const records: string[] = [];
-  for (let i = 0; i < params.recordCount; i++) {
-    const val = params.scenario === ScenarioType.FLOOD
-      ? (1.42 + (i % 5) * 0.03).toFixed(2)
-      : (36.6 + (i % 4) * 0.1).toFixed(1);
-    records.push(`t-${i * 60}s=${val}`);
-  }
-  const metaJson = JSON.stringify({
-    type: 'L2_HIST',
-    dev: params.deviceId,
-    ip: '10.42.0.18',
-    macAvailable: true,
-    mac: '02:1A:79:WW:04:12',
-    geoNote: 'IP/MAC do not identify exact geographical coordinates',
-    samples: records,
-  });
+  const records = Array.from({ length: Math.max(4, params.recordCount) }, (_, idx) => ({
+    s: idx + 1,
+    v: Number((1.12 + ((idx * 7) % 13) * 0.03).toFixed(2)),
+    b: 88 - (idx % 4),
+  }));
+  const payloadBytes = encodeTextPayload(
+    JSON.stringify({
+      kind: 'HIST_BATCH',
+      scenario: params.scenario,
+      dev: params.deviceId,
+      n: records.length,
+      samples: records,
+    })
+  );
 
   return {
     messageId: params.messageId,
     deviceId: params.deviceId,
     layer: MessageLayer.L2,
-    category: PacketCategory.HISTORICAL_LOG,
-    signalType: 'historical_archive',
+    category: PacketCategory.HISTORICAL_BATCH,
+    signalType: `hist_batch_dev_${params.deviceId}`,
     createdAtTick: params.createdAtTick,
-    deadlineTick: params.createdAtTick + 1200,
-    lifetimeTicks: 1800,
+    deadlineTick: params.createdAtTick + 450,
+    lifetimeTicks: 500,
     severityNorm: 0.15,
     urgencyNorm: 0.1,
-    sensorValue: 1.45,
-    rateOfChange: 0.01,
-    summary: `Historical sensor archive + device metadata (${records.length} samples)`,
-    classification: SensorClassification.NORMAL_VARIATION,
-    classificationReason: 'Historical log batch & network metadata queued in background L2 layer (64-byte chunks).',
-    payloadBytes: encodeTextPayload(metaJson),
-    metadata: {
-      ipAddress: '10.42.0.18',
-      macAddressAvailable: true,
-      macAddress: '02:1A:79:WW:04:12',
-      note: 'IP/MAC addresses are local network metadata only and do not give exact geographical coordinates.',
-    },
+    sensorValue: records[records.length - 1].v,
+    rateOfChange: 0,
+    summary: `L2 Historical Archive (${records.length} buffered records, ${payloadBytes.length}B)`,
+    classification: SensorClassification.NORMAL,
+    classificationReason: 'Background archival batch eligible for chunked transfer when L0/L1 clear.',
+    payloadBytes,
   };
 }
 
-export function buildFloodEmergencyMessage(params: {
-  messageId: number;
-  deviceId: number;
-  createdAtTick: number;
-  waterLevelM: number;
-  riseRateMPerMin: number;
-  reason?: string;
-}): GeneratedMessageBlueprint {
-  const { bytes } = encodeCompactL0Payload({
-    layer: MessageLayer.L0,
-    category: PacketCategory.FLOOD_ALERT,
-    severity: 7,
-    deviceId: params.deviceId,
-    messageId: params.messageId,
-    sensorValue: params.waterLevelM,
-    rateOfChange: params.riseRateMPerMin,
-    eventTimeOffsetTicks: params.createdAtTick,
-  });
-
-  return {
-    messageId: params.messageId,
-    deviceId: params.deviceId,
-    layer: MessageLayer.L0,
-    category: PacketCategory.FLOOD_ALERT,
-    signalType: 'water_level',
-    createdAtTick: params.createdAtTick,
-    deadlineTick: params.createdAtTick + 120, // 12s deadline
-    lifetimeTicks: 3600,
-    severityNorm: 1.0,
-    urgencyNorm: 1.0,
-    sensorValue: params.waterLevelM,
-    rateOfChange: params.riseRateMPerMin,
-    summary: `CRITICAL FLOOD ALERT: ${params.waterLevelM.toFixed(2)} m (+${params.riseRateMPerMin.toFixed(2)} m/min)`,
-    classification: SensorClassification.CONFIRMED_THRESHOLD_CROSSING,
-    classificationReason:
-      params.reason ??
-      `Water level ${params.waterLevelM.toFixed(2)} m crossed danger threshold; L0 hard priority assigned.`,
-    payloadBytes: bytes,
-  };
-}
-
-export function buildHumanSosMessages(params: {
-  alertMessageId: number;
-  locationMessageId: number;
-  deviceId: number;
-  createdAtTick: number;
-  incidentNum: number;
-  sosSubtype: 'MEDICAL' | 'TRAPPED' | 'LOST' | 'DANGER';
-  hasGps: boolean;
-  latitude?: number;
-  longitude?: number;
-  accuracyMeters?: number;
-}): GeneratedMessageBlueprint[] {
-  const incidentId = `INC-${String(params.incidentNum).padStart(4, '0')}`;
-  const zoneId = 104;
-  const subtypeCode = { MEDICAL: 1, TRAPPED: 2, LOST: 3, DANGER: 4 }[params.sosSubtype];
-
-  const { bytes: alertBytes } = encodeCompactL0Payload({
-    layer: MessageLayer.L0,
-    category: PacketCategory.HUMAN_SOS,
-    severity: 7,
-    deviceId: params.deviceId,
-    messageId: params.alertMessageId,
-    sensorValue: params.incidentNum,
-    rateOfChange: zoneId + subtypeCode / 100,
-    eventTimeOffsetTicks: params.createdAtTick,
-  });
-
-  const sosBase: SosMetadata = {
-    incidentId,
-    incidentNum: params.incidentNum,
-    sosSubtype: params.sosSubtype,
-    hasGps: params.hasGps,
-    latitude: params.latitude,
-    longitude: params.longitude,
-    accuracyMeters: params.accuracyMeters ?? 6.5,
-    locationTimestampMs: params.createdAtTick * 100,
-    zoneId,
-    isLocationContinuation: false,
-  };
-
-  const alertMsg: GeneratedMessageBlueprint = {
-    messageId: params.alertMessageId,
-    deviceId: params.deviceId,
-    layer: MessageLayer.L0,
-    category: PacketCategory.HUMAN_SOS,
-    signalType: 'sos_alert',
-    createdAtTick: params.createdAtTick,
-    deadlineTick: params.createdAtTick + 100, // 10s deadline
-    lifetimeTicks: 3600,
-    severityNorm: 1.0,
-    urgencyNorm: 1.0,
-    sensorValue: params.incidentNum,
-    rateOfChange: zoneId,
-    summary: `HUMAN SOS (${params.sosSubtype}) ${incidentId} · Zone ${zoneId}`,
-    classification: SensorClassification.HUMAN_SOS_DIRECT,
-    classificationReason: `Human SOS (${params.sosSubtype}) bypasses sensor anomaly filtering and receives immediate L0 priority.`,
-    payloadBytes: alertBytes,
-    sos: sosBase,
-  };
-
-  if (!params.hasGps || params.latitude === undefined || params.longitude === undefined) {
-    return [alertMsg];
-  }
-
-  const contSos: SosMetadata = {
-    ...sosBase,
-    isLocationContinuation: true,
-    parentMessageId: params.alertMessageId,
-  };
-
-  const locMsg: GeneratedMessageBlueprint = {
-    messageId: params.locationMessageId,
-    deviceId: params.deviceId,
-    layer: MessageLayer.L0,
-    category: PacketCategory.SOS_LOCATION,
-    signalType: 'sos_location',
-    createdAtTick: params.createdAtTick,
-    deadlineTick: params.createdAtTick + 120,
-    lifetimeTicks: 3600,
-    severityNorm: 0.99,
-    urgencyNorm: 0.99,
-    sensorValue: params.latitude,
-    rateOfChange: params.longitude,
-    summary: `SOS GPS Continuation ${incidentId} (${params.latitude.toFixed(4)}, ${params.longitude.toFixed(4)})`,
-    classification: SensorClassification.HUMAN_SOS_DIRECT,
-    classificationReason: `Associated L0 GPS location continuation for ${incidentId}; required for full SOS delivery.`,
-    payloadBytes: encodeSosLocationPayload(contSos),
-    sos: contSos,
-  };
-
-  return [alertMsg, locMsg];
-}
-
-function generateConnectivityWindows(config: SimulationConfig, rng: SeededRandom): NetworkWindow[] {
-  if (config.windowMode === 'MANUAL') {
-    return [];
-  }
-  const windows: NetworkWindow[] = [];
-  const effectiveMin = config.datasetPreset === 'MICRO_WINDOWS' ? 1 : config.minWindowSec;
-  const effectiveMax = config.datasetPreset === 'MICRO_WINDOWS' ? 2 : config.maxWindowSec;
-  const minTicks = Math.max(10, Math.min(100, Math.round(effectiveMin * 10)));
-  const maxTicks = Math.max(minTicks, Math.min(100, Math.round(effectiveMax * 10)));
-
-  let cursor = rng.nextInt(15, 35); // first window opens around 1.5s–3.5s
-  let idx = 1;
-  while (cursor < config.durationTicks - 10) {
-    const dur = rng.nextInt(minTicks, maxTicks);
-    const endTick = Math.min(config.durationTicks, cursor + dur);
-    windows.push({
-      id: `WIN-${idx++}`,
-      startTick: cursor,
-      endTick,
-    });
-    const gap = rng.nextInt(55, 110); // 5.5s–11s offline blackout
-    cursor = endTick + gap;
-  }
-  return windows;
-}
-
-/**
- * Evaluates a sequence of flood sensor readings using SensorIntelligenceTracker
- * to produce enriched readings (with baseline, rise rate, layer triggered) and
- * classified L0/L1/L2 messages.
- */
-export function evaluateFloodReadingsDataset(params: {
-  rawReadings: SensorReading[];
-  config: SimulationConfig;
-  deviceId?: number;
-  startMessageId?: number;
-}): { readings: SensorReading[]; messages: GeneratedMessageBlueprint[] } {
-  const deviceId = params.deviceId ?? 12;
-  const tracker = new SensorIntelligenceTracker(params.config.thresholds);
-  let nextMessageId = params.startMessageId ?? 1003;
-  let l0EmittedForContinuousSurge = false;
-
-  const sorted = [...params.rawReadings].sort((a, b) => a.tick - b.tick);
-  const readings: SensorReading[] = [];
+export function buildScenarioTimeline(
+  config: SimulationConfig,
+  presetId?: Phase1PresetId
+): {
+  messages: GeneratedMessageBlueprint[];
+  readings: SensorReading[];
+  events: EnvironmentEvent[];
+} {
   const messages: GeneratedMessageBlueprint[] = [];
-
-  for (const r of sorted) {
-    const observedLevel = r.waterLevelM ?? 1.35;
-    const evalResult = tracker.evaluateReading(observedLevel, r.tick, params.config.tickMs);
-    const isFault = evalResult.classification === SensorClassification.IMPOSSIBLE_SENSOR_SPIKE;
-
-    if (observedLevel < params.config.thresholds.watchWaterLevelM) {
-      l0EmittedForContinuousSurge = false;
-    }
-
-    let layerTriggered: MessageLayer | undefined = undefined;
-
-    if (isFault) {
-      layerTriggered = MessageLayer.L1;
-      messages.push({
-        messageId: nextMessageId++,
-        deviceId,
-        layer: MessageLayer.L1,
-        category: PacketCategory.SENSOR_FAULT,
-        signalType: 'sensor_fault',
-        createdAtTick: r.tick,
-        deadlineTick: r.tick + 200,
-        lifetimeTicks: 240,
-        severityNorm: evalResult.severityNorm,
-        urgencyNorm: evalResult.urgencyNorm,
-        sensorValue: observedLevel,
-        rateOfChange: 0,
-        summary: `Sensor Fault Isolated: Spike ${observedLevel.toFixed(2)} m rejected from L0`,
-        classification: evalResult.classification,
-        classificationReason: evalResult.reason,
-        payloadBytes: encodeTextPayload(
-          JSON.stringify({
-            type: 'FAULT',
-            val: Number(observedLevel.toFixed(2)),
-            baseline: Number(evalResult.rollingMean.toFixed(2)),
-          })
-        ),
-      });
-    } else if (evalResult.layer === MessageLayer.L0) {
-      layerTriggered = MessageLayer.L0;
-      if (!l0EmittedForContinuousSurge) {
-        l0EmittedForContinuousSurge = true;
-        messages.push(
-          buildFloodEmergencyMessage({
-            messageId: nextMessageId++,
-            deviceId,
-            createdAtTick: r.tick,
-            waterLevelM: observedLevel,
-            riseRateMPerMin: evalResult.rateOfChangeMPerMin,
-            reason: evalResult.reason,
-          })
-        );
-      }
-    } else if (evalResult.layer === MessageLayer.L1) {
-      layerTriggered = MessageLayer.L1;
-      messages.push({
-        messageId: nextMessageId++,
-        deviceId,
-        layer: MessageLayer.L1,
-        category: PacketCategory.SENSOR_TREND,
-        signalType: 'water_level_trend',
-        createdAtTick: r.tick,
-        deadlineTick: r.tick + 140,
-        lifetimeTicks: 140, // 14s freshness lifetime
-        severityNorm: evalResult.severityNorm,
-        urgencyNorm: evalResult.urgencyNorm,
-        sensorValue: observedLevel,
-        rateOfChange: evalResult.rateOfChangeMPerMin,
-        summary: `L1 Water Trend: ${observedLevel.toFixed(2)} m (+${evalResult.rateOfChangeMPerMin.toFixed(2)} m/min)`,
-        classification: evalResult.classification,
-        classificationReason: evalResult.reason,
-        payloadBytes: encodeTextPayload(
-          JSON.stringify({
-            type: 'TREND',
-            lvl: Number(observedLevel.toFixed(2)),
-            roc: Number(evalResult.rateOfChangeMPerMin.toFixed(2)),
-            mean: Number(evalResult.rollingMean.toFixed(2)),
-            frozen: evalResult.baselineFrozen,
-          })
-        ),
-      });
-    } else if (r.tick > 0 && r.tick % 120 === 0) {
-      layerTriggered = MessageLayer.L2;
-      messages.push(
-        buildHistoricalBatchMessage({
-          messageId: nextMessageId++,
-          deviceId,
-          createdAtTick: r.tick,
-          recordCount: 10,
-          scenario: params.config.scenario,
-        })
-      );
-    }
-
-    readings.push({
-      ...r,
-      waterLevelM: Number(observedLevel.toFixed(2)),
-      riseRateMPerMin: Number(evalResult.rateOfChangeMPerMin.toFixed(2)),
-      faultInjected: r.faultInjected || isFault,
-      classification: evalResult.classification,
-      layerTriggered,
-      baselineM: Number(evalResult.rollingMean.toFixed(2)),
-    });
-  }
-
-  return { readings, messages };
-}
-
-/**
- * Generates an identical, reproducible environment for both FIFO and WindowWise.
- */
-export function generateEnvironment(config: SimulationConfig): GeneratedEnvironment {
-  const rng = new SeededRandom(config.seed);
-  const windows = generateConnectivityWindows(config, rng);
   const readings: SensorReading[] = [];
-  const messages: GeneratedMessageBlueprint[] = [];
+  const events: EnvironmentEvent[] = [];
 
-  let nextMessageId = 1001;
-  const deviceId = 12;
-  const preset = config.datasetPreset ?? 'STANDARD_STORM';
+  let nextId = 1001;
+  const deviceId = 104;
 
-  // Pre-seed initial L2 historical archives (realistic device backlog before outage)
-  messages.push(
-    buildHistoricalBatchMessage({
-      messageId: nextMessageId++,
-      deviceId,
-      createdAtTick: 0,
-      recordCount: preset === 'HEAVY_BACKLOG' ? 36 : 28,
-      scenario: config.scenario,
-    })
-  );
-  messages.push(
-    buildHistoricalBatchMessage({
-      messageId: nextMessageId++,
-      deviceId,
-      createdAtTick: 18,
-      recordCount: preset === 'HEAVY_BACKLOG' ? 32 : 20,
-      scenario: config.scenario,
-    })
-  );
-  if (preset === 'HEAVY_BACKLOG') {
+  // Initial L2 archival backlog queued at t=0 so FIFO gets congested behind historical logs
+  for (let i = 0; i < 4; i++) {
     messages.push(
       buildHistoricalBatchMessage({
-        messageId: nextMessageId++,
+        messageId: nextId++,
         deviceId,
-        createdAtTick: 36,
-        recordCount: 28,
-        scenario: config.scenario,
-      })
-    );
-    messages.push(
-      buildHistoricalBatchMessage({
-        messageId: nextMessageId++,
-        deviceId,
-        createdAtTick: 54,
-        recordCount: 24,
+        createdAtTick: i * 2,
+        recordCount: 24 + i * 4,
         scenario: config.scenario,
       })
     );
   }
 
-  if (config.scenario === ScenarioType.FLOOD) {
-    let waterLevel = 1.35;
-    let rainfall = 12;
-    let battery = config.initialBatteryPct;
-    const rawReadings: SensorReading[] = [];
+  // Periodic L1 trend updates + fault / L0 emergency triggers
+  const isFlash = presetId === 'FLASH_FLOOD' || presetId === 'SEVERE_BLACKOUT';
+  const totalSamples = Math.min(28, Math.max(12, Math.floor(config.durationTicks / 12)));
 
-    for (let tick = 0; tick < config.durationTicks; tick += 20) {
-      let isFault = false;
+  for (let i = 0; i < totalSamples; i++) {
+    const tick = i * 10 + 4;
+    const batteryPct = Math.max(22, Number(((config.batteryPct ?? 86) - i * 1.1).toFixed(1)));
 
-      if (preset === 'GRADUAL_RISE') {
-        // Steady gradual climb (~0.28 m/min, below rapid-rise L0) crossing Watch 2.2m for L1 trends
-        if (tick === 0) waterLevel = 2.02;
-        if (tick >= 40) {
-          waterLevel += 0.008 + rng.nextRange(0.001, 0.002);
-          rainfall = 28 + rng.nextRange(0, 6);
-        } else {
-          waterLevel += rng.nextRange(0.0, 0.005);
-        }
-      } else if (preset === 'MULTI_SPIKE') {
-        // Multiple sensor glitch spikes that should all be isolated from L0
-        if (tick === 100 || tick === 220 || tick === 340) {
-          isFault = true;
-        } else if (tick >= 260 && tick < 400) {
-          waterLevel += 0.30 + rng.nextRange(0.04, 0.1);
-          rainfall = 68 + rng.nextRange(0, 12);
-        } else {
-          waterLevel += rng.nextRange(-0.02, 0.04);
-        }
-      } else {
-        // STANDARD_STORM, HEAVY_BACKLOG, MICRO_WINDOWS share exact storm telemetry curve
-        if (tick === 120) {
-          isFault = true;
-        } else if (tick >= 160 && tick < 240) {
-          waterLevel += 0.24 + rng.nextRange(0.02, 0.09);
-          rainfall = 42 + rng.nextRange(0, 10);
-        } else if (tick >= 240 && tick < 360) {
-          waterLevel += 0.34 + rng.nextRange(0.05, 0.14);
-          rainfall = 78 + rng.nextRange(0, 15);
-        } else if (tick >= 360) {
-          waterLevel += rng.nextRange(-0.04, 0.06);
-        } else {
-          waterLevel += rng.nextRange(-0.02, 0.05);
-        }
+    if (config.scenario === ScenarioType.FLOOD) {
+      let waterLevelM = 1.45 + Math.sin(i * 0.4) * 0.08;
+      let riseRateMPerMin = 0.04;
+      let faultInjected = false;
+      let classification = SensorClassification.NORMAL;
+      let layer = MessageLayer.L2;
+
+      if (i === 5) {
+        // Rising trend anomaly (L1)
+        waterLevelM = 2.48;
+        riseRateMPerMin = 0.21;
+        classification = SensorClassification.TREND_ANOMALY;
+        layer = MessageLayer.L1;
+      } else if (i === 8 && isFlash) {
+        // Sensor fault outlier isolated to L1 fault instead of triggering false L0 alarm
+        waterLevelM = 12.6;
+        riseRateMPerMin = 4.2;
+        faultInjected = true;
+        classification = SensorClassification.SENSOR_FAULT;
+        layer = MessageLayer.L1;
+      } else if (i === 10 || (isFlash && i === 16)) {
+        // Sustained flood emergency spike -> L0
+        waterLevelM = i === 16 ? 3.92 : 3.45;
+        riseRateMPerMin = i === 16 ? 0.56 : 0.44;
+        classification = SensorClassification.CRITICAL_SPIKE;
+        layer = MessageLayer.L0;
+      } else if (i > 10 && i < 15) {
+        waterLevelM = 2.75 - (i - 10) * 0.14;
+        riseRateMPerMin = -0.08;
+        classification = SensorClassification.TREND_ANOMALY;
+        layer = MessageLayer.L1;
       }
 
-      battery = Math.max(12, battery - 0.15);
-      const observedLevel = isFault ? waterLevel + 4.8 : waterLevel;
-
-      rawReadings.push({
-        tick,
-        timestampMs: tick * config.tickMs,
-        deviceId,
-        waterLevelM: Number(observedLevel.toFixed(2)),
-        rainfallMmHr: Number(rainfall.toFixed(1)),
-        batteryPct: Number(battery.toFixed(1)),
-        faultInjected: isFault,
-      });
-    }
-
-    const evaluated = evaluateFloodReadingsDataset({
-      rawReadings,
-      config,
-      deviceId,
-      startMessageId: nextMessageId,
-    });
-    readings.push(...evaluated.readings);
-    messages.push(...evaluated.messages);
-  } else {
-    // HUMAN SOS Scenario: background telemetry + L1 situational context + urgent SOS with GPS continuation
-    let battery = config.initialBatteryPct;
-    for (let tick = 0; tick < config.durationTicks; tick += 40) {
-      battery = Math.max(15, battery - 0.25);
       readings.push({
         tick,
         timestampMs: tick * config.tickMs,
         deviceId,
-        batteryPct: Number(battery.toFixed(1)),
+        waterLevelM: Number(waterLevelM.toFixed(2)),
+        riseRateMPerMin: Number(riseRateMPerMin.toFixed(2)),
+        rainfallMmHr: Number((18 + (i >= 5 ? 42 : 6)).toFixed(1)),
+        batteryPct,
+        faultInjected,
+        classification,
+        layerTriggered: layer,
+        baselineM: 1.48,
       });
 
-      if (tick === 80) {
+      if (layer === MessageLayer.L0) {
+        const msg = buildFloodEmergencyMessage({
+          messageId: nextId++,
+          deviceId,
+          createdAtTick: tick,
+          waterLevelM,
+          riseRateMPerMin,
+          reason: `Water level ${waterLevelM.toFixed(2)}m exceeded danger threshold (${config.thresholds.dangerLevelM}m).`,
+        });
+        messages.push(msg);
+        events.push({
+          id: `env-alert-${tick}`,
+          tick,
+          type: 'ALERT',
+          layer: MessageLayer.L0,
+          detail: msg.summary,
+        });
+      } else if (faultInjected) {
         messages.push({
-          messageId: nextMessageId++,
+          messageId: nextId++,
+          deviceId,
+          layer: MessageLayer.L1,
+          category: PacketCategory.SENSOR_FAULT,
+          signalType: `flood_fault_dev_${deviceId}`,
+          createdAtTick: tick,
+          deadlineTick: tick + 180,
+          lifetimeTicks: 220,
+          severityNorm: 0.55,
+          urgencyNorm: 0.5,
+          sensorValue: waterLevelM,
+          rateOfChange: riseRateMPerMin,
+          summary: `L1 Sensor Fault Isolated (${waterLevelM.toFixed(1)}m physical outlier)`,
+          classification: SensorClassification.SENSOR_FAULT,
+          classificationReason: 'Single-sample physical outlier isolated; rolling baseline protected.',
+          payloadBytes: encodeTextPayload(
+            JSON.stringify({ fault: true, outlierM: waterLevelM, baselineM: 1.48 })
+          ),
+        });
+        events.push({
+          id: `env-fault-${tick}`,
+          tick,
+          type: 'FAULT',
+          layer: MessageLayer.L1,
+          detail: `Sensor outlier (${waterLevelM.toFixed(1)}m) isolated without false L0 trigger`,
+        });
+      } else if (layer === MessageLayer.L1) {
+        messages.push({
+          messageId: nextId++,
           deviceId,
           layer: MessageLayer.L1,
           category: PacketCategory.SENSOR_TREND,
-          signalType: 'node_vitals',
+          signalType: `flood_trend_dev_${deviceId}`,
+          createdAtTick: tick,
+          deadlineTick: tick + 140,
+          lifetimeTicks: 160,
+          severityNorm: 0.62,
+          urgencyNorm: 0.65,
+          sensorValue: waterLevelM,
+          rateOfChange: riseRateMPerMin,
+          summary: `L1 Flood Trend Warning · ${waterLevelM.toFixed(2)}m (${riseRateMPerMin >= 0 ? '+' : ''}${riseRateMPerMin.toFixed(2)}m/min)`,
+          classification: SensorClassification.TREND_ANOMALY,
+          classificationReason: 'Water level exceeded warning threshold; prioritized ahead of L2 backlog.',
+          payloadBytes: encodeTextPayload(
+            JSON.stringify({ trend: true, waterM: waterLevelM, rise: riseRateMPerMin })
+          ),
+        });
+      } else if (i % 4 === 3) {
+        messages.push(
+          buildHistoricalBatchMessage({
+            messageId: nextId++,
+            deviceId,
+            createdAtTick: tick,
+            recordCount: 16,
+            scenario: config.scenario,
+          })
+        );
+      }
+    } else {
+      // HUMAN_SOS scenario
+      let heartRateBpm = 76 + Math.round(Math.sin(i * 0.5) * 4);
+      let classification = SensorClassification.NORMAL;
+      let layer = MessageLayer.L2;
+
+      if (i === 5 || i === 13) {
+        heartRateBpm = 128 + i;
+        classification = SensorClassification.TREND_ANOMALY;
+        layer = MessageLayer.L1;
+      } else if (i === 9 || (isFlash && i === 16)) {
+        heartRateBpm = 162;
+        classification = SensorClassification.SOS_EVENT;
+        layer = MessageLayer.L0;
+      }
+
+      readings.push({
+        tick,
+        timestampMs: tick * config.tickMs,
+        deviceId,
+        heartRateBpm,
+        batteryPct,
+        faultInjected: false,
+        classification,
+        layerTriggered: layer,
+        baselineM: 76,
+      });
+
+      if (layer === MessageLayer.L0) {
+        const msg = buildHumanSosMessage({
+          messageId: nextId++,
+          deviceId,
+          createdAtTick: tick,
+          heartRateBpm,
+          batteryPct,
+          reason: 'Manual distress beacon / vital distress SOS triggered.',
+        });
+        messages.push(msg);
+        events.push({
+          id: `env-sos-${tick}`,
+          tick,
+          type: 'ALERT',
+          layer: MessageLayer.L0,
+          detail: msg.summary,
+        });
+      } else if (layer === MessageLayer.L1) {
+        messages.push({
+          messageId: nextId++,
+          deviceId,
+          layer: MessageLayer.L1,
+          category: PacketCategory.DEVICE_HEALTH,
+          signalType: `sos_vitals_dev_${deviceId}`,
           createdAtTick: tick,
           deadlineTick: tick + 150,
-          lifetimeTicks: 150,
-          severityNorm: 0.45,
-          urgencyNorm: 0.4,
-          sensorValue: battery,
-          rateOfChange: -0.2,
-          summary: `L1 Responder Node Vitals (Battery ${battery.toFixed(0)}%)`,
-          classification: SensorClassification.GRADUAL_DETERIORATION,
-          classificationReason: 'Field responder battery & link trend queued in L1.',
-          payloadBytes: encodeTextPayload(JSON.stringify({ bat: battery.toFixed(1), rssi: -94 })),
+          lifetimeTicks: 170,
+          severityNorm: 0.65,
+          urgencyNorm: 0.6,
+          sensorValue: heartRateBpm,
+          rateOfChange: 0,
+          summary: `L1 Responder Vitals Warning · HR ${heartRateBpm} bpm`,
+          classification: SensorClassification.TREND_ANOMALY,
+          classificationReason: 'Elevated heart rate telemetry elevated to L1.',
+          payloadBytes: encodeTextPayload(
+            JSON.stringify({ vitals: true, hr: heartRateBpm, bat: batteryPct })
+          ),
         });
-      }
-
-      if (tick === 160) {
-        const sosMsgs = buildHumanSosMessages({
-          alertMessageId: nextMessageId++,
-          locationMessageId: nextMessageId++,
-          deviceId,
-          createdAtTick: tick,
-          incidentNum: 407,
-          sosSubtype: 'TRAPPED',
-          hasGps: true,
-          latitude: 12.9716 + rng.nextRange(-0.01, 0.01),
-          longitude: 77.5946 + rng.nextRange(-0.01, 0.01),
-          accuracyMeters: 5.4,
-        });
-        messages.push(...sosMsgs);
-      }
-
-      if (tick === 360) {
-        const medMsgs = buildHumanSosMessages({
-          alertMessageId: nextMessageId++,
-          locationMessageId: nextMessageId++,
-          deviceId,
-          createdAtTick: tick,
-          incidentNum: 408,
-          sosSubtype: 'MEDICAL',
-          hasGps: true,
-          latitude: 12.9742 + rng.nextRange(-0.01, 0.01),
-          longitude: 77.5991 + rng.nextRange(-0.01, 0.01),
-          accuracyMeters: 4.2,
-        });
-        messages.push(...medMsgs);
+      } else if (i % 4 === 3) {
+        messages.push(
+          buildHistoricalBatchMessage({
+            messageId: nextId++,
+            deviceId,
+            createdAtTick: tick,
+            recordCount: 18,
+            scenario: config.scenario,
+          })
+        );
       }
     }
   }
 
-  // Pre-roll identical loss streams (enough for thousands of transmission attempts)
-  const packetLossRolls: number[] = [];
-  const ackLossRolls: number[] = [];
-  for (let i = 0; i < 4000; i++) {
-    packetLossRolls.push(rng.next());
-    ackLossRolls.push(rng.next());
-  }
-
-  return {
-    config,
-    windows,
-    readings,
-    messages,
-    packetLossRolls,
-    ackLossRolls,
-  };
+  return { messages, readings, events };
 }

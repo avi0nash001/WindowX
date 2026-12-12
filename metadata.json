@@ -1,6 +1,6 @@
 {
   "name": "WindowWise",
-  "description": "Priority-based intermittent connectivity network scheduler and dual FIFO vs WindowWise simulator.",
+  "description": "Priority-based intermittent network communication simulator and live two-laptop telemetry monitoring platform.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }

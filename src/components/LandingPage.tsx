@@ -1,126 +1,140 @@
 import React from 'react';
 import {
+  Activity,
   ArrowRight,
-  Play,
-  ShieldAlert,
-  TrendingUp,
-  Archive,
-  Radio,
-  Cpu,
   CheckCircle2,
   Clock,
   Layers,
-  Zap,
+  Radio,
+  ShieldAlert,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
+import { SimulationMetrics } from '../core/types';
 
-interface LandingPageProps {
+export const LandingPage: React.FC<{
+  windowOpenNow: boolean;
+  fifoMetrics: SimulationMetrics;
+  wwMetrics: SimulationMetrics;
   onStartSimulation: () => void;
-  onViewArchitecture: () => void;
-}
-
-export const LandingPage: React.FC<LandingPageProps> = ({
+  onInspectPackets: () => void;
+  onOpenPhase2: () => void;
+}> = ({
+  windowOpenNow,
+  fifoMetrics,
+  wwMetrics,
   onStartSimulation,
-  onViewArchitecture,
+  onInspectPackets,
+  onOpenPhase2,
 }) => {
   return (
-    <div className="bg-white">
+    <div className="space-y-12">
       {/* Hero Section */}
-      <section className="mx-auto max-w-6xl px-4 pt-12 pb-14 sm:px-6 lg:px-8 lg:pt-16">
-        <div className="grid items-center gap-12 lg:grid-cols-12">
-          <div className="space-y-6 lg:col-span-7">
-            <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
-              <span className="text-teal-700 font-semibold">Team Robo Rangers</span>
-              <span aria-hidden="true">·</span>
-              <span>Hacker Town</span>
-              <span aria-hidden="true">·</span>
-              <span>SIMULATED Phase 1 Prototype</span>
+      <section className="rounded-2xl border border-slate-200 bg-white p-8 shadow-xs md:p-10">
+        <div className="grid items-stretch gap-8 lg:grid-cols-12">
+          <div className="flex flex-col justify-between lg:col-span-7">
+            <div>
+              <p className="text-xs font-semibold tracking-wide text-teal-700">
+                Phase 1 · Browser-Based Intermittent Network Simulator
+              </p>
+              <h1
+                className="mt-3 text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl lg:text-[2.6rem] lg:leading-[1.12]"
+                style={{ textWrap: 'balance' }}
+              >
+                When the network opens, every byte matters.
+              </h1>
+              <p className="mt-4 max-w-2xl text-base leading-relaxed text-slate-600">
+                In disaster zones and remote sensor fields, connectivity may appear for only a few
+                seconds before dropping again. WindowWise replaces first-in-first-out queues with
+                an urgency-aware priority scheduler so critical flood spikes and human SOS beacons
+                never wait behind bulky historical logs.
+              </p>
             </div>
 
-            <h1 className="font-display text-4xl font-extrabold tracking-tight text-slate-950 sm:text-5xl [text-wrap:balance] leading-[1.12]">
-              When the network opens, every byte matters.
-            </h1>
-
-            <p className="max-w-xl text-base leading-relaxed text-slate-600 sm:text-lg">
-              In disaster zones and remote regions, network links may appear for only a few seconds
-              before disconnecting again. WindowWise schedules emergency alerts ahead of routine
-              historical logs so critical messages arrive during the shortest connectivity windows.
-            </p>
-
-            <div className="flex flex-wrap items-center gap-4 pt-1">
+            <div className="mt-8 flex flex-wrap items-center gap-4">
               <button
                 type="button"
                 onClick={onStartSimulation}
-                className="inline-flex items-center gap-2 rounded-xl bg-teal-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-teal-700 whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 rounded-xl bg-teal-600 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-teal-700 whitespace-nowrap"
               >
-                <Play className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
                 Start Simulation
+                <ArrowRight className="h-4 w-4" />
               </button>
               <button
                 type="button"
-                onClick={onViewArchitecture}
-                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-5 py-3 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-100 whitespace-nowrap shrink-0"
+                onClick={onInspectPackets}
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap"
               >
-                View System Overview
-                <ArrowRight className="h-4 w-4 text-slate-500" strokeWidth={1.75} aria-hidden="true" />
+                Inspect Queue & Packets
               </button>
             </div>
           </div>
 
-          {/* Sender -> Intermittent Network -> Receiver Visual Card */}
-          <div className="lg:col-span-5">
-            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-6 shadow-sm">
-              <div className="flex items-center justify-between border-b border-slate-200 pb-3">
-                <span className="text-xs font-semibold text-slate-900">
-                  Communication Flow
+          {/* Sender -> Intermittent Link -> Receiver Architecture Visual */}
+          <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50 p-6 lg:col-span-5">
+            <div className="flex items-center justify-between text-xs text-slate-500">
+              <span>Live Architecture State</span>
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-700">
+                {windowOpenNow ? (
+                  <>
+                    <Wifi className="h-3.5 w-3.5 text-emerald-600" />
+                    Window Open
+                  </>
+                ) : (
+                  <>
+                    <WifiOff className="h-3.5 w-3.5 text-amber-600" />
+                    Link Disconnected
+                  </>
+                )}
+              </span>
+            </div>
+
+            <div className="my-6 space-y-3">
+              <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-4 py-3">
+                <div>
+                  <div className="text-xs text-slate-500">01 · Edge Sender</div>
+                  <div className="text-sm font-semibold text-slate-900">
+                    L0 / L1 / L2 Priority Queue
+                  </div>
+                </div>
+                <span className="font-mono text-xs font-semibold text-blue-700 tabular-nums">
+                  {wwMetrics.totalMessages} msgs
                 </span>
-                <span className="font-mono text-xs text-slate-500">SIMULATED</span>
               </div>
 
-              <div className="mt-5 space-y-4">
-                <div className="flex items-start gap-3.5 rounded-xl border border-slate-200 bg-white p-4">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-700">
-                    <Cpu className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />
-                  </div>
-                  <div>
-                    <div className="text-sm font-semibold text-slate-950">Sender Device</div>
-                    <p className="mt-0.5 text-xs leading-relaxed text-slate-600">
-                      Sorts pending messages into L0 (Emergency), L1 (Trend), and L2 (Archive) without knowing future network windows.
-                    </p>
+              <div className="flex items-center justify-center gap-2 text-xs text-slate-500">
+                <div className="h-px flex-1 bg-slate-200" />
+                <span className="inline-flex items-center gap-1.5 font-medium text-slate-700">
+                  <Radio className="h-3.5 w-3.5 text-teal-600" />
+                  2–4s Intermittent RF / Sat Link
+                </span>
+                <div className="h-px flex-1 bg-slate-200" />
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-4 py-3">
+                <div>
+                  <div className="text-xs text-slate-500">02 · Base Receiver</div>
+                  <div className="text-sm font-semibold text-slate-900">
+                    ACK & Duplicate Suppression
                   </div>
                 </div>
+                <span className="font-mono text-xs font-semibold text-emerald-700 tabular-nums">
+                  {wwMetrics.acksReceived} ACKs
+                </span>
+              </div>
+            </div>
 
-                <div className="flex items-center justify-center gap-2 text-xs font-medium text-slate-500">
-                  <ArrowRight className="h-4 w-4 rotate-90 text-teal-600" strokeWidth={2} aria-hidden="true" />
-                  <span>Unpredictable 1–10s connectivity bursts</span>
+            <div className="grid grid-cols-2 gap-3 border-t border-slate-200 pt-4 text-xs">
+              <div>
+                <div className="text-slate-500">FIFO L0 Delivery</div>
+                <div className="mt-0.5 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                  {fifoMetrics.l0DeliveryRatePct}%
                 </div>
-
-                <div className="flex items-start gap-3.5 rounded-xl border border-slate-200 bg-white p-4">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-50 text-amber-700">
-                    <Radio className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />
-                  </div>
-                  <div>
-                    <div className="text-sm font-semibold text-slate-950">Intermittent Network</div>
-                    <p className="mt-0.5 text-xs leading-relaxed text-slate-600">
-                      Unstable link with packet loss and ACK loss. Controlled independently outside the sender.
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-center gap-2 text-xs font-medium text-slate-500">
-                  <ArrowRight className="h-4 w-4 rotate-90 text-teal-600" strokeWidth={2} aria-hidden="true" />
-                  <span>Verified packets + returning ACKs</span>
-                </div>
-
-                <div className="flex items-start gap-3.5 rounded-xl border border-slate-200 bg-white p-4">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-teal-50 text-teal-700">
-                    <CheckCircle2 className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />
-                  </div>
-                  <div>
-                    <div className="text-sm font-semibold text-slate-950">Receiver Station</div>
-                    <p className="mt-0.5 text-xs leading-relaxed text-slate-600">
-                      Deduplicates retries, reassembles 64-byte chunks, and verifies delivery with matching ACKs.
-                    </p>
-                  </div>
+              </div>
+              <div>
+                <div className="text-slate-500">WindowWise L0 Delivery</div>
+                <div className="mt-0.5 font-mono text-base font-semibold text-teal-700 tabular-nums">
+                  {wwMetrics.l0DeliveryRatePct}%
                 </div>
               </div>
             </div>
@@ -128,157 +142,155 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         </div>
       </section>
 
-      {/* Three Information Layers: L0, L1, L2 */}
-      <section className="border-t border-slate-100 bg-slate-50/70 py-14">
-        <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
-          <div className="max-w-2xl">
-            <h2 className="font-display text-2xl font-bold text-slate-950">
-              Three Priority Layers Built for Short Windows
+      {/* L0 / L1 / L2 Priority Tiers */}
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <h2 className="text-xl font-bold text-slate-900">
+              Three-Tier Information Architecture
             </h2>
-            <p className="mt-2 text-sm text-slate-600">
-              Every message is classified automatically with an explicit explanation so urgent alerts never wait behind background telemetry.
+            <p className="mt-1 text-sm text-slate-600">
+              Every sensor reading and distress event is classified at the edge before entering the
+              transmission scheduler.
+            </p>
+          </div>
+          <span className="text-xs text-slate-500">
+            Preemption · Coalescing · Chunked Resumption
+          </span>
+        </div>
+
+        <div className="grid gap-5 md:grid-cols-3">
+          <div className="rounded-xl border border-slate-200 bg-white p-6">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-red-700">Layer 0 · Critical</span>
+              <ShieldAlert className="h-4 w-4 text-red-600" />
+            </div>
+            <h3 className="mt-2 text-base font-semibold text-slate-900">
+              Flood Emergencies & Human SOS
+            </h3>
+            <p className="mt-2 text-sm leading-relaxed text-slate-600">
+              Compact 10-byte binary frames with highest base score and short retry delays. Preempts
+              all background archives the instant a window opens.
             </p>
           </div>
 
-          <div className="mt-8 grid gap-6 md:grid-cols-3">
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-              <div className="flex items-center justify-between">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-red-50 text-red-600">
-                  <ShieldAlert className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />
-                </div>
-                <span className="font-mono text-xs font-bold text-red-700">L0 · CRITICAL ALERT</span>
-              </div>
-              <h3 className="mt-4 font-display text-lg font-semibold text-slate-950">
-                Always Sent First
-              </h3>
-              <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                Flood danger thresholds, rapid surges, and Human SOS alerts (with GPS coordinates). Encoded into a compact 10-byte application payload.
-              </p>
-              <div className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
-                Never dropped · Preempts L2 between chunks
-              </div>
+          <div className="rounded-xl border border-slate-200 bg-white p-6">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-amber-700">Layer 1 · Elevated</span>
+              <Activity className="h-4 w-4 text-amber-600" />
             </div>
+            <h3 className="mt-2 text-base font-semibold text-slate-900">
+              Sensor Trends & Fault Isolation
+            </h3>
+            <p className="mt-2 text-sm leading-relaxed text-slate-600">
+              Captures rising water anomalies, vitals spikes, and physical outlier faults while
+              coalescing stale unstarted updates for the same signal.
+            </p>
+          </div>
 
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-              <div className="flex items-center justify-between">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-50 text-amber-600">
-                  <TrendingUp className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />
-                </div>
-                <span className="font-mono text-xs font-bold text-amber-700">L1 · TREND DATA</span>
-              </div>
-              <h3 className="mt-4 font-display text-lg font-semibold text-slate-950">
-                Freshness-Aware Updates
-              </h3>
-              <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                Gradual rise alerts, rate-of-change readings, and isolated sensor faults. Newer readings supersede older unsent ones automatically.
-              </p>
-              <div className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
-                Expired trends skipped · Frozen Watch baseline
-              </div>
+          <div className="rounded-xl border border-slate-200 bg-white p-6">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-blue-700">Layer 2 · Background</span>
+              <Layers className="h-4 w-4 text-blue-600" />
             </div>
-
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-              <div className="flex items-center justify-between">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
-                  <Archive className="h-5 w-5" strokeWidth={1.75} aria-hidden="true" />
-                </div>
-                <span className="font-mono text-xs font-bold text-blue-700">L2 · HISTORICAL LOGS</span>
-              </div>
-              <h3 className="mt-4 font-display text-lg font-semibold text-slate-950">
-                64-Byte Resumable Chunks
-              </h3>
-              <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                Historical sensor archives and device network metadata transmitted in background gaps without blocking urgent traffic.
-              </p>
-              <div className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
-                Resumes from last ACK · Cannot overtake L0
-              </div>
-            </div>
+            <h3 className="mt-2 text-base font-semibold text-slate-900">
+              Historical Archives & Logs
+            </h3>
+            <p className="mt-2 text-sm leading-relaxed text-slate-600">
+              Multi-chunk JSON batches split into 96-byte frames that pause cleanly when windows
+              close or when an L0 emergency arrives.
+            </p>
           </div>
         </div>
       </section>
 
-      {/* FIFO vs WindowWise Comparison + Key Benefits */}
-      <section className="py-14">
-        <div className="mx-auto max-w-6xl space-y-12 px-4 sm:px-6 lg:px-8">
-          <div className="grid gap-6 md:grid-cols-2">
-            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-6 shadow-sm">
-              <div className="flex items-center justify-between">
-                <h3 className="font-display text-lg font-bold text-slate-950">
-                  Traditional FIFO Queue
-                </h3>
-                <span className="font-mono text-xs font-semibold text-slate-500">BASELINE</span>
-              </div>
-              <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                Sends every message strictly in creation order. If 25 historical records are queued before a flood alert occurs, the alert waits at the back of the line while brief connectivity windows close.
-              </p>
-              <div className="mt-5 flex flex-wrap items-center gap-2 font-mono text-xs">
-                <span className="rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-blue-800">L2 Chunk 1</span>
-                <span className="text-slate-400">→</span>
-                <span className="rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-blue-800">L2 Chunk 2</span>
-                <span className="text-slate-400">→</span>
-                <span className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 font-semibold text-red-700">L0 Emergency Waiting</span>
-              </div>
-            </div>
-
-            <div className="rounded-2xl border border-teal-200 bg-white p-6 shadow-sm">
-              <div className="flex items-center justify-between">
-                <h3 className="font-display text-lg font-bold text-slate-950">
-                  WindowWise Priority Scheduler
-                </h3>
-                <span className="font-mono text-xs font-semibold text-teal-700">INTELLIGENT</span>
-              </div>
-              <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                Finishes any in-flight packet safely, then immediately promotes L0 emergencies to the front. After receiving its ACK, L2 resumes from its exact last acknowledged 64-byte chunk.
-              </p>
-              <div className="mt-5 flex flex-wrap items-center gap-2 font-mono text-xs">
-                <span className="rounded-lg bg-red-600 px-2.5 py-1.5 font-semibold text-white">L0 Emergency Sent 1st</span>
-                <span className="text-slate-400">→</span>
-                <span className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-amber-900">L1 Trend</span>
-                <span className="text-slate-400">→</span>
-                <span className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-blue-800">L2 Resumes</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Key Benefits */}
+      {/* FIFO vs WindowWise Summary */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-8">
+        <div className="grid gap-8 md:grid-cols-2">
           <div>
-            <h2 className="font-display text-xl font-bold text-slate-950">
-              Key Engineering Benefits
+            <div className="text-xs font-semibold text-slate-500">Baseline Comparison</div>
+            <h2 className="mt-1 text-xl font-bold text-slate-900">
+              FIFO Queue vs WindowWise Scheduler
             </h2>
-            <div className="mt-5 grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-5">
-                <Clock className="h-5 w-5 text-teal-600" strokeWidth={1.75} aria-hidden="true" />
-                <h3 className="mt-3 text-sm font-semibold text-slate-950">Faster Critical Delivery</h3>
-                <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                  L0 overrides all background queues so life-safety alerts fit into short 1–10s windows.
-                </p>
+            <p className="mt-2 text-sm leading-relaxed text-slate-600">
+              Both schedulers receive identical events, connectivity windows, bitrate constraints,
+              and deterministic packet/ACK loss in real time. Only the transmission ordering policy
+              differs.
+            </p>
+            <div className="mt-5 space-y-2.5 text-sm text-slate-700">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-teal-600" />
+                <span>L0 critical alerts skip ahead of queued L2 archival chunks</span>
               </div>
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-5">
-                <Layers className="h-5 w-5 text-blue-600" strokeWidth={1.75} aria-hidden="true" />
-                <h3 className="mt-3 text-sm font-semibold text-slate-950">Zero Wasted Progress</h3>
-                <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                  Chunk-level ACKs ensure interrupted L2 transfers resume cleanly without re-sending old chunks.
-                </p>
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-teal-600" />
+                <span>Chunk-level ACKs avoid retransmitting entire batches on drops</span>
               </div>
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-5">
-                <CheckCircle2 className="h-5 w-5 text-teal-600" strokeWidth={1.75} aria-hidden="true" />
-                <h3 className="mt-3 text-sm font-semibold text-slate-950">Duplicate-Safe Receiver</h3>
-                <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                  Lost ACKs trigger safe retries that the receiver re-acknowledges without storing duplicate records.
-                </p>
+              <div className="flex items-center gap-2">
+                <Clock className="h-4 w-4 shrink-0 text-teal-600" />
+                <span>Deadline-aware aging prevents starvation during repeated outages</span>
               </div>
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-5">
-                <Zap className="h-5 w-5 text-blue-600" strokeWidth={1.75} aria-hidden="true" />
-                <h3 className="mt-3 text-sm font-semibold text-slate-950">Fair Seeded Benchmarks</h3>
-                <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                  Identical timestamps, packet loss, and hidden window schedules drive both FIFO and WindowWise.
-                </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-4">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+              <div className="text-xs text-slate-500">Delivered Messages</div>
+              <div className="mt-2 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+                {wwMetrics.deliveredMessages} / {wwMetrics.totalMessages}
+              </div>
+              <div className="mt-1 text-xs text-slate-500">
+                FIFO: {fifoMetrics.deliveredMessages} / {fifoMetrics.totalMessages}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+              <div className="text-xs text-slate-500">L0 Mean Latency</div>
+              <div className="mt-2 font-mono text-2xl font-bold text-teal-700 tabular-nums">
+                {wwMetrics.l0MeanLatencyTicks !== null
+                  ? `${(wwMetrics.l0MeanLatencyTicks * 0.1).toFixed(1)}s`
+                  : 'Pending'}
+              </div>
+              <div className="mt-1 text-xs text-slate-500">
+                FIFO:{' '}
+                {fifoMetrics.l0MeanLatencyTicks !== null
+                  ? `${(fifoMetrics.l0MeanLatencyTicks * 0.1).toFixed(1)}s`
+                  : 'Pending'}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+              <div className="text-xs text-slate-500">Critical Byte Share</div>
+              <div className="mt-2 font-mono text-2xl font-bold text-blue-700 tabular-nums">
+                {wwMetrics.criticalBytesSharePct}%
+              </div>
+              <div className="mt-1 text-xs text-slate-500">
+                FIFO: {fifoMetrics.criticalBytesSharePct}%
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+              <div className="text-xs text-slate-500">Expired L0 Alerts</div>
+              <div className="mt-2 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+                {wwMetrics.l0ExpiredCount}
+              </div>
+              <div className="mt-1 text-xs text-slate-500">
+                FIFO: {fifoMetrics.l0ExpiredCount}
               </div>
             </div>
           </div>
         </div>
       </section>
+
+      {/* Discreet Phase 2 entry footer */}
+      <footer className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-6 text-xs text-slate-500">
+        <span>WindowWise · Team Robo Rangers · Standalone Phase 1 Browser Simulator</span>
+        <button
+          type="button"
+          onClick={onOpenPhase2}
+          className="inline-flex items-center gap-1.5 font-medium text-teal-700 transition-colors hover:text-teal-800"
+        >
+          Open Phase 2 Two-Laptop Live System
+          <ArrowRight className="h-3.5 w-3.5" />
+        </button>
+      </footer>
     </div>
   );
 };

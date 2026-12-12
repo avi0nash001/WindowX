@@ -1,861 +1,767 @@
-import { ReceiverEngine, SenderEngine } from './protocol';
 import {
-  buildFloodEmergencyMessage,
-  buildHistoricalBatchMessage,
-  buildHumanSosMessages,
-  createDefaultConfig,
-  evaluateFloodReadingsDataset,
-  generateEnvironment,
-} from './scenarios';
-import { SensorIntelligenceTracker } from './sensorIntelligence';
-import { SimulatedNetworkOracle, SimulatedTransport } from './transport';
+  calculatePacketSizeBreakdown,
+  chunkPayloadBytes,
+  decodeTextPayload,
+} from './packet';
+import { buildScenarioTimeline, Phase1PresetId } from './scenarios';
 import {
+  AcceptedMessageRecord,
+  AckEvent,
   DeliveryState,
-  EnergyModelAssumptions,
-  ExperimentMetrics,
-  GeneratedEnvironment,
+  EnvironmentEvent,
   GeneratedMessageBlueprint,
   MessageLayer,
-  NetworkWindow,
-  PacketCategory,
-  ReceiverCommandType,
-  SchedulerPolicy,
-  SensorClassification,
+  PacketFrame,
+  QueuedMessage,
+  RetryProfile,
+  SchedulingPolicy,
+  ScoreBreakdown,
   SensorReading,
+  SideEvent,
   SimulationConfig,
-  TimelineEvent,
-  WirePacket,
+  SimulationMetrics,
+  WindowSlot,
 } from './types';
-import { encodeTextPayload } from './packet';
 
-export const DEFAULT_ENERGY_ASSUMPTIONS: EnergyModelAssumptions = {
-  txPowerMw: 120,
-  rxWaitPowerMw: 45,
-  idlePowerMw: 2,
-  note: 'Analytical radio power estimate (120 mW TX, 45 mW RX-wait, 2 mW idle). Not measured hardware power.',
-};
+function createPrng(seed: number): () => number {
+  let state = (seed >>> 0) || 1;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function deterministicRoll(seed: number, saltA: number, saltB: number): number {
+  let x = (seed ^ Math.imul(saltA + 1, 0x9e3779b1) ^ Math.imul(saltB + 7, 0x85ebca6b)) >>> 0;
+  x ^= x >>> 16;
+  x = Math.imul(x, 0x7feb352d) >>> 0;
+  x ^= x >>> 15;
+  x = Math.imul(x, 0x846ca68b) >>> 0;
+  x ^= x >>> 16;
+  return x / 4294967296;
+}
+
+export function generateSeededWindows(
+  config: SimulationConfig,
+  fromTick = 0,
+  startWindowId = 1
+): WindowSlot[] {
+  if (config.windowMode === 'MANUAL') return [];
+  const rand = createPrng(config.seed + fromTick * 17);
+  const windows: WindowSlot[] = [];
+  const minTicks = Math.max(5, Math.round((config.minWindowSec * 1000) / config.tickMs));
+  const maxTicks = Math.max(minTicks, Math.round((config.maxWindowSec * 1000) / config.tickMs));
+
+  let cursor = fromTick + Math.round(minTicks * 0.6);
+  let nextId = startWindowId;
+  while (cursor < config.durationTicks) {
+    const duration = minTicks + Math.floor(rand() * (maxTicks - minTicks + 1));
+    const endTick = Math.min(config.durationTicks, cursor + duration);
+    windows.push({
+      id: nextId++,
+      startTick: cursor,
+      endTick,
+      source: 'SEEDED',
+    });
+    const gap = Math.max(18, Math.round(duration * (1.8 + rand() * 1.4)));
+    cursor = endTick + gap;
+  }
+  return windows;
+}
+
+export function computeWindowWiseScore(
+  item: QueuedMessage,
+  currentTick: number,
+  config: SimulationConfig
+): { breakdown: ScoreBreakdown; reason: string } {
+  const bp = item.blueprint;
+  const layerBase =
+    bp.layer === MessageLayer.L0 ? 1000 : bp.layer === MessageLayer.L1 ? 240 : 40;
+  const severityWeight = Math.round(bp.severityNorm * 120);
+
+  const totalLife = Math.max(1, bp.deadlineTick - bp.createdAtTick);
+  const remaining = Math.max(0, bp.deadlineTick - currentTick);
+  const deadlinePressure = 1 - Math.min(1, remaining / totalLife);
+  const urgencyWeight = Math.round((bp.urgencyNorm * 0.5 + deadlinePressure * 0.5) * 140);
+
+  const retryBoost = Math.min(80, item.attempts * 18);
+  const ageBoost = Math.min(60, Math.floor(Math.max(0, currentTick - bp.createdAtTick) / 8));
+  const remainingChunks = Math.max(1, item.totalChunks - item.ackedChunks.length);
+  const sizePenalty = Math.min(70, (remainingChunks - 1) * 12);
+
+  const battery = config.batteryPct ?? 85;
+  const batteryPenalty =
+    bp.layer === MessageLayer.L2 &&
+    (battery < 30 || config.retryProfile === RetryProfile.LOW_BATTERY)
+      ? 90
+      : 0;
+
+  const totalScore = Number(
+    (
+      layerBase +
+      severityWeight +
+      urgencyWeight +
+      retryBoost +
+      ageBoost -
+      sizePenalty -
+      batteryPenalty
+    ).toFixed(1)
+  );
+
+  const reason =
+    bp.layer === MessageLayer.L0
+      ? `L0 emergency priority (${totalScore} pts) preempts background queue`
+      : bp.layer === MessageLayer.L1
+      ? `L1 warning priority (${totalScore} pts) ahead of L2 backlog`
+      : `L2 archival chunk ${item.nextChunkIndex + 1}/${item.totalChunks} (${totalScore} pts)`;
+
+  return {
+    breakdown: {
+      layerBase,
+      severityWeight,
+      urgencyWeight,
+      retryBoost,
+      ageBoost,
+      sizePenalty,
+      batteryPenalty,
+      totalScore,
+    },
+    reason,
+  };
+}
 
 export interface PolicySimulationSide {
-  policy: SchedulerPolicy;
-  sender: SenderEngine;
-  receiver: ReceiverEngine;
-  transport: SimulatedTransport;
-  events: TimelineEvent[];
-  lastPacket: WirePacket | null;
+  policy: SchedulingPolicy;
+  sender: {
+    queue: QueuedMessage[];
+    inFlight: { packet: PacketFrame; sentAtTick: number } | null;
+    retries: number;
+    totalBytesTransmitted: number;
+  };
+  receiver: {
+    acceptedMessages: Map<number, AcceptedMessageRecord>;
+    duplicateEvents: Array<{ messageId: number; chunkIndex: number; tick: number }>;
+    ackHistory: AckEvent[];
+  };
+  events: SideEvent[];
+  lastPacket: PacketFrame | null;
+  txCounterSeq: number;
+  busyUntilTick: number;
+  rawChunksByMessageId: Map<number, Uint8Array[]>;
+}
+
+function createSide(policy: SchedulingPolicy): PolicySimulationSide {
+  return {
+    policy,
+    sender: {
+      queue: [],
+      inFlight: null,
+      retries: 0,
+      totalBytesTransmitted: 0,
+    },
+    receiver: {
+      acceptedMessages: new Map(),
+      duplicateEvents: [],
+      ackHistory: [],
+    },
+    events: [],
+    lastPacket: null,
+    txCounterSeq: 1,
+    busyUntilTick: 0,
+    rawChunksByMessageId: new Map(),
+  };
 }
 
 export class DualExperimentEngine {
   public config: SimulationConfig;
-  public environment: GeneratedEnvironment;
   public currentTick = 0;
-  public manualWindows: NetworkWindow[] = [];
-  public manualActiveWindow: NetworkWindow | null = null;
-  public customWindows: NetworkWindow[] | null = null;
-  public customReadings: SensorReading[] | null = null;
+  public manualActiveWindow: WindowSlot | null = null;
+  public seededWindows: WindowSlot[] = [];
+  public manualWindowsHistory: WindowSlot[] = [];
   public injectedMessages: GeneratedMessageBlueprint[] = [];
-  public envEvents: TimelineEvent[] = [];
+  public envEvents: EnvironmentEvent[] = [];
+  public environment: {
+    messages: GeneratedMessageBlueprint[];
+    readings: SensorReading[];
+  } = { messages: [], readings: [] };
 
-  public fifo: PolicySimulationSide;
-  public windowwise: PolicySimulationSide;
+  public fifo: PolicySimulationSide = createSide('FIFO');
+  public windowwise: PolicySimulationSide = createSide('WINDOWWISE');
 
-  private blueprintById = new Map<number, GeneratedMessageBlueprint>();
-  private nextDynamicMessageId = 5000;
-  private nextDynamicIncidentNum = 900;
-  private lastWindowOpenState = false;
-  private eventSeq = 0;
+  private activePresetId?: Phase1PresetId;
 
-  constructor(config?: SimulationConfig) {
-    this.config = config ?? createDefaultConfig();
-    this.environment = generateEnvironment(this.config);
-    this.manualWindows = [];
-    this.rebuildBlueprintIndex();
-    this.fifo = this.createSide(SchedulerPolicy.FIFO);
-    this.windowwise = this.createSide(SchedulerPolicy.WINDOWWISE);
-    this.enqueueMessagesForTick(0);
-  }
-
-  private rebuildBlueprintIndex(): void {
-    this.blueprintById.clear();
-    for (const msg of this.environment.messages) {
-      this.blueprintById.set(msg.messageId, msg);
-    }
-    for (const msg of this.injectedMessages) {
-      this.blueprintById.set(msg.messageId, msg);
-    }
-  }
-
-  public isWindowOpenAt(tick: number): boolean {
-    if (this.config.windowMode === 'MANUAL') {
-      if (this.manualActiveWindow && tick >= this.manualActiveWindow.startTick) {
-        return true;
-      }
-      return this.manualWindows.some((w) => tick >= w.startTick && tick < w.endTick);
-    }
-    if (this.manualActiveWindow && tick >= this.manualActiveWindow.startTick) {
-      return true;
-    }
-    return this.environment.windows.some((w) => tick >= w.startTick && tick < w.endTick);
-  }
-
-  public getActiveWindows(): NetworkWindow[] {
-    const base =
-      this.config.windowMode === 'MANUAL'
-        ? [...this.manualWindows]
-        : [...this.environment.windows];
-    if (this.manualActiveWindow) {
-      base.push(this.manualActiveWindow);
-    }
-    return base;
-  }
-
-  private createOracle(): SimulatedNetworkOracle {
-    return {
-      isWindowOpen: (tick: number) => this.isWindowOpenAt(tick),
-      nextPacketLossRoll: (idx: number) =>
-        this.environment.packetLossRolls[idx % this.environment.packetLossRolls.length] ?? 0.5,
-      nextAckLossRoll: (idx: number) =>
-        this.environment.ackLossRolls[idx % this.environment.ackLossRolls.length] ?? 0.5,
-      packetLossRate: this.config.packetLossRate,
-      ackLossRate: this.config.ackLossRate,
-    };
-  }
-
-  private createSide(policy: SchedulerPolicy): PolicySimulationSide {
-    const events: TimelineEvent[] = [];
-    const receiver = new ReceiverEngine();
-
-    const addEvent = (ev: Omit<TimelineEvent, 'id'>) => {
-      events.push({
-        ...ev,
-        id: `${policy}-${++this.eventSeq}`,
-      });
-    };
-
-    const sideRef: { sender?: SenderEngine; lastPacket: WirePacket | null } = {
-      lastPacket: null,
-    };
-
-    const transport = new SimulatedTransport({
-      oracle: this.createOracle(),
-      onPacketDeliveredToReceiver: (packet, arrivalTick) => {
-        return receiver.receivePacket(packet, arrivalTick, (id) =>
-          this.blueprintById.get(id)
-        );
-      },
-      onOutcomeObserved: ({ tick, kind, packet, ack }) => {
-        if (kind === 'PACKET_BLOCKED') {
-          addEvent({
-            tick,
-            policy,
-            type: 'PACKET_LOST',
-            messageId: packet.messageId,
-            layer: packet.layer,
-            chunkIndex: packet.chunkIndex,
-            txCounter: packet.txCounter,
-            detail: `Packet blocked (network window closed) for ${packet.layer} #${packet.messageId}`,
-          });
-        } else if (kind === 'PACKET_LOST') {
-          addEvent({
-            tick,
-            policy,
-            type: 'PACKET_LOST',
-            messageId: packet.messageId,
-            layer: packet.layer,
-            chunkIndex: packet.chunkIndex,
-            txCounter: packet.txCounter,
-            detail: `Channel packet loss on ${packet.layer} #${packet.messageId} chunk ${packet.chunkIndex + 1}/${packet.totalChunks} (tx#${packet.txCounter})`,
-          });
-        } else if (kind === 'PACKET_DELIVERED') {
-          addEvent({
-            tick,
-            policy,
-            type: 'PACKET_DELIVERED_RX',
-            messageId: packet.messageId,
-            layer: packet.layer,
-            chunkIndex: packet.chunkIndex,
-            txCounter: packet.txCounter,
-            detail: `Receiver accepted ${packet.layer} #${packet.messageId} chunk ${packet.chunkIndex + 1}/${packet.totalChunks}`,
-          });
-        } else if (kind === 'ACK_BLOCKED' || kind === 'ACK_LOST') {
-          addEvent({
-            tick,
-            policy,
-            type: 'ACK_LOST',
-            messageId: packet.messageId,
-            layer: packet.layer,
-            chunkIndex: packet.chunkIndex,
-            txCounter: packet.txCounter,
-            detail:
-              kind === 'ACK_BLOCKED'
-                ? `ACK blocked by window close for #${packet.messageId} (receiver already stored chunk)`
-                : `ACK lost on return path for #${packet.messageId} (receiver already stored chunk)`,
-          });
-        }
-        if (ack && receiver.duplicateEvents.some((d) => d.txCounter === ack.txCounter && d.messageId === ack.messageId)) {
-          addEvent({
-            tick,
-            policy,
-            type: 'DUPLICATE_DETECTED',
-            messageId: packet.messageId,
-            layer: packet.layer,
-            chunkIndex: packet.chunkIndex,
-            txCounter: packet.txCounter,
-            detail: `Duplicate suppressed at receiver for #${packet.messageId} chunk ${packet.chunkIndex + 1}; re-ACK sent`,
-          });
-        }
-      },
-    });
-
-    const sender = new SenderEngine({
-      policy,
-      transport,
-      onEvent: (ev) => {
-        if (ev.type === 'ACK_RECEIVED') {
-          const hist = receiver.ackHistory.find(
-            (a) =>
-              a.messageId === ev.messageId &&
-              a.chunkIndex === ev.chunkIndex &&
-              a.txCounter === ev.txCounter
-          );
-          if (hist) hist.deliveredToSender = true;
-        }
-        addEvent(ev);
-      },
-      onCommandAcked: (cmdId, tick) => {
-        receiver.markCommandAcknowledged(cmdId, tick);
-      },
-    });
-
-    const originalTransmit = transport.transmit.bind(transport);
-    transport.transmit = (packet, nowTick) => {
-      sideRef.lastPacket = packet;
-      side.lastPacket = packet;
-      originalTransmit(packet, nowTick);
-    };
-
-    const side: PolicySimulationSide = {
-      policy,
-      sender,
-      receiver,
-      transport,
-      events,
-      lastPacket: null,
-    };
-    return side;
-  }
-
-  public reset(newConfig?: SimulationConfig): void {
-    if (newConfig) {
-      this.config = { ...newConfig };
-    }
-    this.customReadings = null;
-    this.customWindows = null;
-    this.environment = generateEnvironment(this.config);
-    this.currentTick = 0;
-    this.manualWindows = [];
-    this.manualActiveWindow = null;
-    this.injectedMessages = [];
-    this.envEvents = [];
-    this.lastWindowOpenState = false;
-    this.nextDynamicMessageId = 5000;
-    this.rebuildBlueprintIndex();
-    this.fifo = this.createSide(SchedulerPolicy.FIFO);
-    this.windowwise = this.createSide(SchedulerPolicy.WINDOWWISE);
-    this.enqueueMessagesForTick(0);
-  }
-
-  private replayFromEnvironment(targetTick: number, preservedReadings: SensorReading[], preservedWindows: NetworkWindow[]): void {
-    const initialL2 = this.environment.messages.filter(
-      (m) => m.category === PacketCategory.HISTORICAL_LOG && m.createdAtTick < 60
-    );
-    const evaluated =
-      this.config.scenario === 'FLOOD'
-        ? evaluateFloodReadingsDataset({
-            rawReadings: preservedReadings,
-            config: this.config,
-            deviceId: 12,
-            startMessageId: 1001 + initialL2.length,
-          })
-        : { readings: preservedReadings, messages: this.environment.messages.filter((m) => !initialL2.includes(m)) };
-
-    this.customReadings = evaluated.readings;
-    this.customWindows = [...preservedWindows];
-    this.environment = {
-      ...this.environment,
-      config: this.config,
-      windows: [...preservedWindows],
-      readings: evaluated.readings,
-      messages:
-        this.config.scenario === 'FLOOD'
-          ? [...initialL2, ...evaluated.messages]
-          : this.environment.messages,
-    };
-
-    this.currentTick = 0;
-    this.manualWindows = [];
-    this.manualActiveWindow = null;
-    this.injectedMessages = [];
-    this.envEvents = [];
-    this.lastWindowOpenState = false;
-    this.nextDynamicMessageId = 5000;
-    this.rebuildBlueprintIndex();
-    this.fifo = this.createSide(SchedulerPolicy.FIFO);
-    this.windowwise = this.createSide(SchedulerPolicy.WINDOWWISE);
-    this.enqueueMessagesForTick(0);
-    if (targetTick > 0) {
-      this.step(targetTick);
-    }
-  }
-
-  /**
-   * Manipulates a reading at a specific tick on the graph dataset and authentically
-   * re-evaluates SensorIntelligenceTracker + replays up to the current tick.
-   */
-  public manipulateDatasetPoint(tick: number, waterLevelM: number, isFaultSpike = false): void {
-    const clampedLevel = Number(Math.max(0.2, Math.min(12, waterLevelM)).toFixed(2));
-    const currentList = [...this.environment.readings];
-    const existingIdx = currentList.findIndex((r) => r.tick === tick);
-    const baseBattery =
-      existingIdx >= 0
-        ? currentList[existingIdx].batteryPct
-        : currentList[currentList.length - 1]?.batteryPct ?? this.config.initialBatteryPct;
-
-    const updatedReading: SensorReading = {
-      tick,
-      timestampMs: tick * this.config.tickMs,
-      deviceId: 12,
-      waterLevelM: clampedLevel,
-      rainfallMmHr: clampedLevel >= this.config.thresholds.dangerWaterLevelM ? 82 : 36,
-      batteryPct: baseBattery,
-      faultInjected: isFaultSpike,
-    };
-
-    if (existingIdx >= 0) {
-      currentList[existingIdx] = updatedReading;
-    } else {
-      currentList.push(updatedReading);
-      currentList.sort((a, b) => a.tick - b.tick);
-    }
-
-    this.replayFromEnvironment(this.currentTick, currentList, this.environment.windows);
-  }
-
-  /**
-   * Live-streams a new manipulated reading directly at the current tick without resetting.
-   */
-  public applyLiveSensorSample(waterLevelM: number, isFaultSpike = false): void {
-    const tick = this.currentTick;
-    const clampedLevel = Number(Math.max(0.2, Math.min(12, waterLevelM)).toFixed(2));
-
-    // Replay tracker across prior readings up to current tick so baseline & freeze state are exact
-    const tracker = new SensorIntelligenceTracker(this.config.thresholds);
-    const priorReadings = this.environment.readings
-      .filter((r) => r.tick < tick && r.waterLevelM !== undefined)
-      .sort((a, b) => a.tick - b.tick);
-
-    for (const r of priorReadings) {
-      tracker.evaluateReading(r.waterLevelM!, r.tick, this.config.tickMs);
-    }
-
-    const evalResult = tracker.evaluateReading(clampedLevel, tick, this.config.tickMs);
-    const isFault = isFaultSpike || evalResult.classification === SensorClassification.IMPOSSIBLE_SENSOR_SPIKE;
-
-    let layerTriggered: MessageLayer | undefined = undefined;
-    let liveMsg: GeneratedMessageBlueprint | null = null;
-
-    if (isFault) {
-      layerTriggered = MessageLayer.L1;
-      liveMsg = {
-        messageId: this.nextDynamicMessageId++,
-        deviceId: 12,
-        layer: MessageLayer.L1,
-        category: PacketCategory.SENSOR_FAULT,
-        signalType: 'sensor_fault',
-        createdAtTick: tick,
-        deadlineTick: tick + 200,
-        lifetimeTicks: 240,
-        severityNorm: evalResult.severityNorm,
-        urgencyNorm: evalResult.urgencyNorm,
-        sensorValue: clampedLevel,
-        rateOfChange: 0,
-        summary: `Live Manipulated Spike Isolated: ${clampedLevel.toFixed(2)} m rejected from L0`,
-        classification: SensorClassification.IMPOSSIBLE_SENSOR_SPIKE,
-        classificationReason: evalResult.reason,
-        payloadBytes: encodeTextPayload(
-          JSON.stringify({
-            type: 'FAULT',
-            val: clampedLevel,
-            baseline: Number(evalResult.rollingMean.toFixed(2)),
-          })
-        ),
-      };
-    } else if (evalResult.layer === MessageLayer.L0) {
-      layerTriggered = MessageLayer.L0;
-      liveMsg = buildFloodEmergencyMessage({
-        messageId: this.nextDynamicMessageId++,
-        deviceId: 12,
-        createdAtTick: tick,
-        waterLevelM: clampedLevel,
-        riseRateMPerMin: evalResult.rateOfChangeMPerMin,
-        reason: `Live dataset manipulation triggered L0: ${evalResult.reason}`,
-      });
-    } else if (evalResult.layer === MessageLayer.L1) {
-      layerTriggered = MessageLayer.L1;
-      liveMsg = {
-        messageId: this.nextDynamicMessageId++,
-        deviceId: 12,
-        layer: MessageLayer.L1,
-        category: PacketCategory.SENSOR_TREND,
-        signalType: 'water_level_trend',
-        createdAtTick: tick,
-        deadlineTick: tick + 140,
-        lifetimeTicks: 140,
-        severityNorm: evalResult.severityNorm,
-        urgencyNorm: evalResult.urgencyNorm,
-        sensorValue: clampedLevel,
-        rateOfChange: evalResult.rateOfChangeMPerMin,
-        summary: `Live Water Trend: ${clampedLevel.toFixed(2)} m (${evalResult.rateOfChangeMPerMin >= 0 ? '+' : ''}${evalResult.rateOfChangeMPerMin.toFixed(2)} m/min)`,
-        classification: evalResult.classification,
-        classificationReason: evalResult.reason,
-        payloadBytes: encodeTextPayload(
-          JSON.stringify({
-            type: 'TREND',
-            lvl: clampedLevel,
-            roc: Number(evalResult.rateOfChangeMPerMin.toFixed(2)),
-            mean: Number(evalResult.rollingMean.toFixed(2)),
-            frozen: evalResult.baselineFrozen,
-          })
-        ),
-      };
-    } else {
-      layerTriggered = MessageLayer.L2;
-      liveMsg = buildHistoricalBatchMessage({
-        messageId: this.nextDynamicMessageId++,
-        deviceId: 12,
-        createdAtTick: tick,
-        recordCount: 12,
-        scenario: this.config.scenario,
-      });
-    }
-
-    const latestBattery =
-      priorReadings[priorReadings.length - 1]?.batteryPct ?? this.config.initialBatteryPct;
-
-    const liveReading: SensorReading = {
-      tick,
-      timestampMs: tick * this.config.tickMs,
-      deviceId: 12,
-      waterLevelM: clampedLevel,
-      riseRateMPerMin: Number(evalResult.rateOfChangeMPerMin.toFixed(2)),
-      rainfallMmHr: clampedLevel >= this.config.thresholds.dangerWaterLevelM ? 85 : 32,
-      batteryPct: latestBattery,
-      faultInjected: isFault,
-      classification: isFault ? SensorClassification.IMPOSSIBLE_SENSOR_SPIKE : evalResult.classification,
-      layerTriggered,
-      baselineM: Number(evalResult.rollingMean.toFixed(2)),
-    };
-
-    const existingIdx = this.environment.readings.findIndex((r) => r.tick === tick);
-    if (existingIdx >= 0) {
-      this.environment.readings[existingIdx] = liveReading;
-    } else {
-      this.environment.readings.push(liveReading);
-      this.environment.readings.sort((a, b) => a.tick - b.tick);
-    }
-    this.customReadings = [...this.environment.readings];
-
-    if (liveMsg) {
-      this.injectedMessages.push(liveMsg);
-      this.blueprintById.set(liveMsg.messageId, liveMsg);
-      this.fifo.sender.enqueueMessage(liveMsg, tick);
-      this.windowwise.sender.enqueueMessage(liveMsg, tick);
-    }
-  }
-
-  public manipulateThresholds(watchWaterLevelM: number, dangerWaterLevelM: number): void {
+  constructor(config: SimulationConfig, presetId?: Phase1PresetId) {
     this.config = {
-      ...this.config,
-      thresholds: {
-        ...this.config.thresholds,
-        watchWaterLevelM: Number(watchWaterLevelM.toFixed(2)),
-        dangerWaterLevelM: Number(Math.max(watchWaterLevelM + 0.3, dangerWaterLevelM).toFixed(2)),
-      },
+      ...config,
+      thresholds: { ...config.thresholds },
     };
-    this.replayFromEnvironment(this.currentTick, this.environment.readings, this.environment.windows);
+    this.activePresetId = presetId;
+    this.initFromConfig();
   }
 
-  public addCustomWindow(startSec: number, durationSec: number): void {
-    const startTick = Math.max(0, Math.min(this.config.durationTicks - 10, Math.round(startSec * 10)));
-    const endTick = Math.min(
-      this.config.durationTicks,
-      startTick + Math.max(10, Math.min(100, Math.round(durationSec * 10)))
-    );
-    const nextWindows = [
-      ...this.environment.windows,
-      {
-        id: `USR-${this.environment.windows.length + 1}`,
-        startTick,
-        endTick,
-      },
-    ].sort((a, b) => a.startTick - b.startTick);
-    this.replayFromEnvironment(this.currentTick, this.environment.readings, nextWindows);
-  }
+  private initFromConfig(): void {
+    this.currentTick = 0;
+    this.manualActiveWindow = null;
+    this.manualWindowsHistory = [];
+    this.injectedMessages = [];
+    this.seededWindows = generateSeededWindows(this.config, 0, 1);
 
-  public removeWindow(windowId: string): void {
-    const nextWindows = this.environment.windows.filter((w) => w.id !== windowId);
-    this.replayFromEnvironment(this.currentTick, this.environment.readings, nextWindows);
-  }
+    const timeline = buildScenarioTimeline(this.config, this.activePresetId);
+    this.environment = {
+      messages: timeline.messages,
+      readings: timeline.readings,
+    };
+    this.envEvents = [...timeline.events];
 
-  public getDatasetMonitorSeries(): Array<{
-    tick: number;
-    timeSec: string;
-    observed: boolean;
-    waterLevelM: number | null;
-    scheduledWaterLevelM: number | null;
-    baselineM: number | null;
-    riseRateMPerMin: number;
-    faultInjected: boolean;
-    layerTriggered?: MessageLayer;
-    windowOpen: boolean;
-    fifoDelivered: number | null;
-    wwDelivered: number | null;
-    fifoPending: number | null;
-    wwPending: number | null;
-    fifoUsefulBytes: number | null;
-    wwUsefulBytes: number | null;
-  }> {
-    const ticksSet = new Set<number>();
-    for (const r of this.environment.readings) ticksSet.add(r.tick);
-    if (!ticksSet.has(this.currentTick) && this.currentTick <= this.config.durationTicks) {
-      ticksSet.add(this.currentTick);
+    for (const w of this.seededWindows) {
+      this.envEvents.push({
+        id: `win-open-${w.id}`,
+        tick: w.startTick,
+        type: 'WINDOW_OPEN',
+        detail: `Link window #${w.id} open (${((w.endTick - w.startTick) * this.config.tickMs / 1000).toFixed(1)}s)`,
+      });
     }
+    this.envEvents.sort((a, b) => a.tick - b.tick);
 
-    const sortedTicks = Array.from(ticksSet).sort((a, b) => a - b);
-    return sortedTicks.map((t) => {
-      const reading =
-        this.environment.readings.find((r) => r.tick === t) ??
-        [...this.environment.readings].reverse().find((r) => r.tick <= t);
-      const isObserved = t <= this.currentTick;
+    this.fifo = createSide('FIFO');
+    this.windowwise = createSide('WINDOWWISE');
+  }
 
-      const fifoDelivered = isObserved
-        ? this.fifo.sender.queue.filter(
-            (q) => q.state === DeliveryState.DELIVERED && (q.deliveredAtTick ?? Infinity) <= t
-          ).length
-        : null;
-      const wwDelivered = isObserved
-        ? this.windowwise.sender.queue.filter(
-            (q) => q.state === DeliveryState.DELIVERED && (q.deliveredAtTick ?? Infinity) <= t
-          ).length
-        : null;
-
-      const fifoGenerated = isObserved
-        ? this.fifo.sender.queue.filter((q) => q.blueprint.createdAtTick <= t).length
-        : 0;
-      const wwGenerated = isObserved
-        ? this.windowwise.sender.queue.filter((q) => q.blueprint.createdAtTick <= t).length
-        : 0;
-
-      const fifoUsefulBytes = isObserved
-        ? this.fifo.sender.queue
-            .filter((q) => q.state === DeliveryState.DELIVERED && (q.deliveredAtTick ?? Infinity) <= t)
-            .reduce((acc, q) => acc + q.blueprint.payloadBytes.length, 0)
-        : null;
-      const wwUsefulBytes = isObserved
-        ? this.windowwise.sender.queue
-            .filter((q) => q.state === DeliveryState.DELIVERED && (q.deliveredAtTick ?? Infinity) <= t)
-            .reduce((acc, q) => acc + q.blueprint.payloadBytes.length, 0)
-        : null;
-
-      return {
-        tick: t,
-        timeSec: `${(t * 0.1).toFixed(1)}s`,
-        observed: isObserved,
-        waterLevelM: isObserved ? reading?.waterLevelM ?? null : null,
-        scheduledWaterLevelM: reading?.waterLevelM ?? null,
-        baselineM: isObserved ? reading?.baselineM ?? null : null,
-        riseRateMPerMin: reading?.riseRateMPerMin ?? 0,
-        faultInjected: Boolean(reading?.faultInjected),
-        layerTriggered: reading?.layerTriggered,
-        windowOpen: this.isWindowOpenAt(t),
-        fifoDelivered,
-        wwDelivered,
-        fifoPending:
-          fifoDelivered === null ? null : Math.max(0, fifoGenerated - fifoDelivered),
-        wwPending:
-          wwDelivered === null ? null : Math.max(0, wwGenerated - wwDelivered),
-        fifoUsefulBytes,
-        wwUsefulBytes,
+  public reset(newConfig?: SimulationConfig, presetId?: Phase1PresetId): void {
+    if (newConfig) {
+      this.config = {
+        ...newConfig,
+        thresholds: { ...newConfig.thresholds },
       };
-    });
+    }
+    if (presetId !== undefined) {
+      this.activePresetId = presetId;
+    }
+    this.initFromConfig();
   }
 
-  private enqueueMessagesForTick(tick: number): void {
-    const due = this.environment.messages.filter((m) => m.createdAtTick === tick);
-    for (const bp of due) {
-      this.fifo.sender.enqueueMessage(bp, tick);
-      this.windowwise.sender.enqueueMessage(bp, tick);
+  public ensureDurationHeadroom(targetTick: number): void {
+    if (targetTick <= this.config.durationTicks) return;
+    const prevEnd = this.config.durationTicks;
+    this.config.durationTicks = Math.max(targetTick + 120, prevEnd + 200);
+    if (this.config.windowMode === 'AUTO_SEEDED') {
+      const lastEnd =
+        this.seededWindows.length > 0
+          ? this.seededWindows[this.seededWindows.length - 1].endTick
+          : prevEnd;
+      const nextId = this.seededWindows.length + 1;
+      const extra = generateSeededWindows(this.config, Math.max(prevEnd, lastEnd + 10), nextId);
+      this.seededWindows.push(...extra);
     }
   }
 
-  public injectHistoricalBacklog(): void {
-    const msg = buildHistoricalBatchMessage({
-      messageId: this.nextDynamicMessageId++,
-      deviceId: 12,
-      createdAtTick: this.currentTick,
-      recordCount: 18,
-      scenario: this.config.scenario,
-    });
-    this.injectedMessages.push(msg);
-    this.blueprintById.set(msg.messageId, msg);
-    this.fifo.sender.enqueueMessage(msg, this.currentTick);
-    this.windowwise.sender.enqueueMessage(msg, this.currentTick);
+  public enqueueCustomMessage(bp: GeneratedMessageBlueprint, tick: number): void {
+    const normalized: GeneratedMessageBlueprint = {
+      ...bp,
+      createdAtTick: tick,
+    };
+    this.injectedMessages.push(normalized);
+    this.enqueueIntoSide(this.fifo, normalized, tick);
+    this.enqueueIntoSide(this.windowwise, normalized, tick);
   }
 
-  public injectFloodEmergency(): void {
-    const msg = buildFloodEmergencyMessage({
-      messageId: this.nextDynamicMessageId++,
-      deviceId: 12,
-      createdAtTick: this.currentTick,
-      waterLevelM: Math.max(3.85, this.config.thresholds.dangerWaterLevelM + 0.35),
-      riseRateMPerMin: 0.62,
-      reason: 'Manual Hackathon Demo / Operator Flood Danger Trigger crossed threshold; L0 hard override.',
-    });
-    this.injectedMessages.push(msg);
-    this.blueprintById.set(msg.messageId, msg);
-    this.fifo.sender.enqueueMessage(msg, this.currentTick);
-    this.windowwise.sender.enqueueMessage(msg, this.currentTick);
-  }
+  private enqueueIntoSide(
+    side: PolicySimulationSide,
+    bp: GeneratedMessageBlueprint,
+    tick: number
+  ): void {
+    const chunks = chunkPayloadBytes(bp.payloadBytes);
+    side.rawChunksByMessageId.set(bp.messageId, chunks);
 
-  public injectHumanSos(subtype: 'MEDICAL' | 'TRAPPED' | 'LOST' | 'DANGER' = 'TRAPPED', hasGps = true): void {
-    const msgs = buildHumanSosMessages({
-      alertMessageId: this.nextDynamicMessageId++,
-      locationMessageId: this.nextDynamicMessageId++,
-      deviceId: 12,
-      createdAtTick: this.currentTick,
-      incidentNum: this.nextDynamicIncidentNum++,
-      sosSubtype: subtype,
-      hasGps,
-      latitude: hasGps ? 12.9716 : undefined,
-      longitude: hasGps ? 77.5946 : undefined,
-      accuracyMeters: 4.8,
-    });
-    for (const msg of msgs) {
-      this.injectedMessages.push(msg);
-      this.blueprintById.set(msg.messageId, msg);
-      this.fifo.sender.enqueueMessage(msg, this.currentTick);
-      this.windowwise.sender.enqueueMessage(msg, this.currentTick);
+    // WindowWise coalescing: newer unstarted L1/L2 update for same signal supersedes stale unstarted one
+    if (
+      side.policy === 'WINDOWWISE' &&
+      (bp.layer === MessageLayer.L1 || bp.layer === MessageLayer.L2)
+    ) {
+      for (const existing of side.sender.queue) {
+        if (
+          existing.blueprint.signalType === bp.signalType &&
+          existing.state === DeliveryState.QUEUED &&
+          existing.ackedChunks.length === 0 &&
+          existing.blueprint.messageId !== bp.messageId
+        ) {
+          existing.state = DeliveryState.SUPERSEDED;
+          existing.supersededByMessageId = bp.messageId;
+          side.events.push({
+            id: `sup-${existing.blueprint.messageId}-${tick}`,
+            tick,
+            type: 'SUPERSEDE',
+            messageId: existing.blueprint.messageId,
+            layer: existing.blueprint.layer,
+            detail: `Older ${existing.blueprint.layer} #${existing.blueprint.messageId} superseded by fresher #${bp.messageId}`,
+          });
+        }
+      }
     }
+
+    const queued: QueuedMessage = {
+      blueprint: bp,
+      state: DeliveryState.QUEUED,
+      totalChunks: chunks.length,
+      ackedChunks: [],
+      sentChunksPendingAck: [],
+      nextChunkIndex: 0,
+      attempts: 0,
+      lastAttemptTick: null,
+      nextRetryTick: tick,
+      lastScore: 0,
+      scoreBreakdown: null,
+      selectionReason:
+        side.policy === 'FIFO'
+          ? 'FIFO arrival order'
+          : 'Awaiting WindowWise priority evaluation',
+      deliveredAtTick: null,
+    };
+
+    if (side.policy === 'WINDOWWISE') {
+      const scored = computeWindowWiseScore(queued, tick, this.config);
+      queued.lastScore = scored.breakdown.totalScore;
+      queued.scoreBreakdown = scored.breakdown;
+      queued.selectionReason = scored.reason;
+    }
+
+    side.sender.queue.push(queued);
   }
 
   public openManualWindow(): void {
     if (this.manualActiveWindow) return;
-    this.manualActiveWindow = {
-      id: `MAN-${this.manualWindows.length + 1}`,
+    const w: WindowSlot = {
+      id: 900 + this.manualWindowsHistory.length + 1,
       startTick: this.currentTick,
-      endTick: this.config.durationTicks + 1000,
+      endTick: this.currentTick + 50,
+      source: 'MANUAL',
     };
+    this.manualActiveWindow = w;
+    this.envEvents.push({
+      id: `man-open-${this.currentTick}`,
+      tick: this.currentTick,
+      type: 'WINDOW_OPEN',
+      detail: 'Manual connectivity window opened',
+    });
   }
 
   public closeManualWindow(): void {
-    if (this.manualActiveWindow) {
-      this.manualWindows.push({
-        ...this.manualActiveWindow,
-        endTick: Math.max(this.manualActiveWindow.startTick + 1, this.currentTick),
-      });
-      this.manualActiveWindow = null;
-    }
+    if (!this.manualActiveWindow) return;
+    const closed: WindowSlot = {
+      ...this.manualActiveWindow,
+      endTick: this.currentTick,
+    };
+    this.manualWindowsHistory.push(closed);
+    this.manualActiveWindow = null;
+    this.envEvents.push({
+      id: `man-close-${this.currentTick}`,
+      tick: this.currentTick,
+      type: 'WINDOW_CLOSE',
+      detail: 'Manual connectivity window closed',
+    });
   }
 
-  public issueReceiverCommand(type: ReceiverCommandType, parameter: string): void {
-    this.fifo.receiver.queueCommand(type, parameter, this.currentTick);
-    this.windowwise.receiver.queueCommand(type, parameter, this.currentTick);
+  public getActiveWindows(): WindowSlot[] {
+    const list =
+      this.config.windowMode === 'AUTO_SEEDED'
+        ? [...this.seededWindows]
+        : [...this.manualWindowsHistory];
+    if (this.manualActiveWindow) {
+      list.push(this.manualActiveWindow);
+    }
+    return list;
+  }
+
+  public isWindowOpenAt(tick: number): boolean {
+    if (this.manualActiveWindow && tick >= this.manualActiveWindow.startTick) {
+      return true;
+    }
+    if (this.config.windowMode === 'AUTO_SEEDED') {
+      return this.seededWindows.some((w) => tick >= w.startTick && tick < w.endTick);
+    }
+    return this.manualWindowsHistory.some((w) => tick >= w.startTick && tick < w.endTick);
   }
 
   public step(ticks = 1): void {
-    for (let i = 0; i < ticks; i++) {
-      if (this.currentTick >= this.config.durationTicks) break;
-
-      const tick = this.currentTick;
-      const openNow = this.isWindowOpenAt(tick);
-      if (openNow !== this.lastWindowOpenState) {
-        this.envEvents.push({
-          id: `ENV-${++this.eventSeq}`,
-          tick,
-          policy: 'ENV',
-          type: openNow ? 'WINDOW_OPEN' : 'WINDOW_CLOSE',
-          detail: openNow
-            ? `Connectivity window OPENED at t=${(tick * 0.1).toFixed(1)}s`
-            : `Connectivity window CLOSED at t=${(tick * 0.1).toFixed(1)}s`,
-        });
-        this.lastWindowOpenState = openNow;
-      }
-
-      if (tick > 0) {
-        this.enqueueMessagesForTick(tick);
-      }
-
-      const reading = this.environment.readings.find((r) => r.tick <= tick)
-        ? [...this.environment.readings].reverse().find((r) => r.tick <= tick)
-        : undefined;
-      const batteryPct = reading?.batteryPct ?? this.config.initialBatteryPct;
-
-      // Advance both channels and senders identically
-      this.fifo.transport.stepChannel(tick);
-      this.windowwise.transport.stepChannel(tick);
-
-      this.fifo.sender.stepTick({
-        nowTick: tick,
-        tickMs: this.config.tickMs,
-        linkBitrateBps: this.config.linkBitrateBps,
-        retryProfile: this.config.retryProfile,
-        customAckTimeoutMs: this.config.customAckTimeoutMs,
-        batteryPct,
-        weights: this.config.weights,
-      });
-
-      this.windowwise.sender.stepTick({
-        nowTick: tick,
-        tickMs: this.config.tickMs,
-        linkBitrateBps: this.config.linkBitrateBps,
-        retryProfile: this.config.retryProfile,
-        customAckTimeoutMs: this.config.customAckTimeoutMs,
-        batteryPct,
-        weights: this.config.weights,
-      });
-
-      this.currentTick++;
+    const count = Math.max(1, Math.round(ticks));
+    for (let i = 0; i < count; i++) {
+      this.stepSingleTick();
     }
   }
 
   public runToCompletion(): void {
-    const remaining = this.config.durationTicks - this.currentTick;
+    const remaining = Math.max(0, this.config.durationTicks - this.currentTick);
     if (remaining > 0) {
       this.step(remaining);
     }
   }
 
-  public computeMetrics(side: PolicySimulationSide): ExperimentMetrics {
-    const queue = side.sender.queue;
-    const tickMs = this.config.tickMs;
+  private stepSingleTick(): void {
+    const tick = this.currentTick;
 
-    const l0Messages = queue.filter((m) => m.blueprint.layer === MessageLayer.L0);
-    const deliveredL0 = l0Messages.filter((m) => m.state === DeliveryState.DELIVERED);
-
-    let timeToFirstCriticalMs: number | null = null;
-    if (deliveredL0.length > 0) {
-      const delays = deliveredL0.map(
-        (m) => ((m.deliveredAtTick ?? 0) - m.blueprint.createdAtTick) * tickMs
-      );
-      timeToFirstCriticalMs = Math.min(...delays);
-    }
-
-    const criticalDeliveredBeforeDeadline = deliveredL0.filter(
-      (m) => (m.deliveredAtTick ?? Infinity) <= m.blueprint.deadlineTick
-    ).length;
-
-    // SOS full delivery requires BOTH initial SOS alert AND its GPS continuation (when GPS available)
-    const sosAlerts = queue.filter(
-      (m) =>
-        m.blueprint.category === PacketCategory.HUMAN_SOS &&
-        !m.blueprint.sos?.isLocationContinuation
-    );
-    const sosFullyDelivered = sosAlerts.filter((alert) => {
-      if (alert.state !== DeliveryState.DELIVERED) return false;
-      if (!alert.blueprint.sos?.hasGps) return true;
-      const cont = queue.find(
-        (m) =>
-          m.blueprint.sos?.isLocationContinuation &&
-          m.blueprint.sos?.incidentId === alert.blueprint.sos?.incidentId
-      );
-      return cont?.state === DeliveryState.DELIVERED;
-    }).length;
-
-    let usefulBytesDelivered = 0;
-    for (const rec of side.receiver.acceptedMessages.values()) {
-      const bp = this.blueprintById.get(rec.messageId);
-      if (!bp) continue;
-      if (rec.isComplete) {
-        usefulBytesDelivered += bp.payloadBytes.length;
-      } else {
-        // Count acknowledged unique chunks
-        const chunkBytes = bp.layer === MessageLayer.L2 ? 64 : bp.payloadBytes.length;
-        usefulBytesDelivered += rec.receivedChunks.length * chunkBytes;
+    // Enqueue any scheduled environment messages created at this tick
+    for (const bp of this.environment.messages) {
+      if (bp.createdAtTick === tick) {
+        this.enqueueIntoSide(this.fifo, bp, tick);
+        this.enqueueIntoSide(this.windowwise, bp, tick);
       }
     }
 
-    const deliveredMsgs = queue.filter((m) => m.state === DeliveryState.DELIVERED);
-    let averageAgeOfInformationMs: number | null = null;
-    if (deliveredMsgs.length > 0) {
-      const totalAoi = deliveredMsgs.reduce(
-        (acc, m) => acc + ((m.deliveredAtTick ?? 0) - m.blueprint.createdAtTick) * tickMs,
-        0
-      );
-      averageAgeOfInformationMs = Math.round(totalAoi / deliveredMsgs.length);
+    const windowOpen = this.isWindowOpenAt(tick);
+    this.advanceSide(this.fifo, tick, windowOpen);
+    this.advanceSide(this.windowwise, tick, windowOpen);
+
+    this.currentTick += 1;
+  }
+
+  private getRetryDelayTicks(layer: MessageLayer, attempts: number): number {
+    const profile = this.config.retryProfile;
+    if (profile === RetryProfile.EMERGENCY || layer === MessageLayer.L0) {
+      return Math.min(4, 1 + Math.floor(attempts / 2));
+    }
+    if (profile === RetryProfile.LOW_BATTERY) {
+      return Math.min(18, 4 + attempts * 3);
+    }
+    if (profile === RetryProfile.NORMAL) {
+      return Math.min(10, 2 + attempts * 2);
+    }
+    // ADAPTIVE
+    return layer === MessageLayer.L1 ? Math.min(6, 2 + attempts) : Math.min(14, 3 + attempts * 2);
+  }
+
+  private advanceSide(
+    side: PolicySimulationSide,
+    tick: number,
+    windowOpen: boolean
+  ): void {
+    // 1. Expire overdue non-delivered items
+    for (const item of side.sender.queue) {
+      if (
+        item.state === DeliveryState.QUEUED ||
+        item.state === DeliveryState.PARTIAL ||
+        item.state === DeliveryState.IN_FLIGHT
+      ) {
+        const hardExpiry = item.blueprint.createdAtTick + item.blueprint.lifetimeTicks;
+        if (tick > hardExpiry && item.ackedChunks.length < item.totalChunks) {
+          item.state = DeliveryState.EXPIRED;
+          if (side.sender.inFlight?.packet.messageId === item.blueprint.messageId) {
+            side.sender.inFlight = null;
+          }
+          side.events.push({
+            id: `exp-${item.blueprint.messageId}-${tick}`,
+            tick,
+            type: 'EXPIRE',
+            messageId: item.blueprint.messageId,
+            layer: item.blueprint.layer,
+            detail: `${item.blueprint.layer} #${item.blueprint.messageId} expired before delivery`,
+          });
+        }
+      }
     }
 
-    const undeliveredMessages = queue.filter(
-      (m) => m.state !== DeliveryState.DELIVERED
-    ).length;
+    // 2. Refresh WindowWise dynamic priority scores for queued/partial items
+    if (side.policy === 'WINDOWWISE') {
+      for (const item of side.sender.queue) {
+        if (item.state === DeliveryState.QUEUED || item.state === DeliveryState.PARTIAL) {
+          const scored = computeWindowWiseScore(item, tick, this.config);
+          item.lastScore = scored.breakdown.totalScore;
+          item.scoreBreakdown = scored.breakdown;
+          item.selectionReason = scored.reason;
+        }
+      }
+    }
 
-    const txSeconds = (side.sender.activeTxTicks * tickMs) / 1000;
-    const rxWaitSeconds = (side.sender.activeRxWaitTicks * tickMs) / 1000;
-    const idleSeconds = (side.sender.idleTicks * tickMs) / 1000;
+    // 3. Resolve in-flight packet at receiver + ACK path
+    if (side.sender.inFlight && tick >= side.busyUntilTick) {
+      const { packet, sentAtTick } = side.sender.inFlight;
+      side.sender.inFlight = null;
+      const queuedItem = side.sender.queue.find(
+        (q) => q.blueprint.messageId === packet.messageId
+      );
 
-    const estimatedEnergyMj = Number(
-      (
-        txSeconds * DEFAULT_ENERGY_ASSUMPTIONS.txPowerMw +
-        rxWaitSeconds * DEFAULT_ENERGY_ASSUMPTIONS.rxWaitPowerMw +
-        idleSeconds * DEFAULT_ENERGY_ASSUMPTIONS.idlePowerMw
-      ).toFixed(2)
+      if (!windowOpen) {
+        if (queuedItem && queuedItem.state === DeliveryState.IN_FLIGHT) {
+          queuedItem.state =
+            queuedItem.ackedChunks.length > 0 ? DeliveryState.PARTIAL : DeliveryState.QUEUED;
+          queuedItem.nextRetryTick = tick + 1;
+        }
+      } else {
+        const pktRoll = deterministicRoll(this.config.seed, packet.txCounter, sentAtTick);
+        if (pktRoll < this.config.packetLossRate) {
+          side.sender.retries += 1;
+          if (queuedItem && queuedItem.state !== DeliveryState.EXPIRED) {
+            queuedItem.state =
+              queuedItem.ackedChunks.length > 0 ? DeliveryState.PARTIAL : DeliveryState.QUEUED;
+            queuedItem.nextRetryTick =
+              tick + this.getRetryDelayTicks(queuedItem.blueprint.layer, queuedItem.attempts);
+          }
+          side.events.push({
+            id: `drop-pkt-${packet.txCounter}-${tick}`,
+            tick,
+            type: 'DROP_PKT',
+            messageId: packet.messageId,
+            layer: packet.layer,
+            detail: `Packet #${packet.messageId} (chunk ${packet.chunkIndex + 1}/${packet.totalChunks}) dropped on channel`,
+          });
+        } else {
+          // Receiver accepts packet chunk (deduplicated)
+          let rec = side.receiver.acceptedMessages.get(packet.messageId);
+          const allChunks = side.rawChunksByMessageId.get(packet.messageId) ?? [];
+          if (!rec) {
+            rec = {
+              messageId: packet.messageId,
+              layer: packet.layer,
+              totalChunks: packet.totalChunks,
+              receivedChunks: [],
+              isComplete: false,
+              firstReceivedAtTick: tick,
+              completedAtTick: null,
+              summary: packet.summary,
+              decodedPayloadPreview: decodeTextPayload(
+                queuedItem?.blueprint.payloadBytes ?? packet.payloadChunk
+              ),
+            };
+            side.receiver.acceptedMessages.set(packet.messageId, rec);
+          }
+          if (rec.receivedChunks.includes(packet.chunkIndex)) {
+            side.receiver.duplicateEvents.push({
+              messageId: packet.messageId,
+              chunkIndex: packet.chunkIndex,
+              tick,
+            });
+            side.events.push({
+              id: `dup-${packet.txCounter}-${tick}`,
+              tick,
+              type: 'DUPLICATE',
+              messageId: packet.messageId,
+              layer: packet.layer,
+              detail: `Duplicate chunk ${packet.chunkIndex + 1} suppressed for #${packet.messageId}`,
+            });
+          } else {
+            rec.receivedChunks.push(packet.chunkIndex);
+            rec.receivedChunks.sort((a, b) => a - b);
+            if (rec.receivedChunks.length >= rec.totalChunks) {
+              rec.isComplete = true;
+              rec.completedAtTick = tick;
+              if (allChunks.length > 0) {
+                const combined = new Uint8Array(
+                  allChunks.reduce((acc, c) => acc + c.length, 0)
+                );
+                let off = 0;
+                for (const c of allChunks) {
+                  combined.set(c, off);
+                  off += c.length;
+                }
+                rec.decodedPayloadPreview = decodeTextPayload(combined);
+              }
+            }
+          }
+
+          // Return ACK path
+          const ackRoll = deterministicRoll(
+            this.config.seed + 991,
+            packet.txCounter,
+            tick
+          );
+          const ackDelivered = ackRoll >= this.config.ackLossRate;
+          side.receiver.ackHistory.push({
+            messageId: packet.messageId,
+            chunkIndex: packet.chunkIndex,
+            tick,
+            deliveredToSender: ackDelivered,
+            policy: side.policy,
+          });
+
+          if (ackDelivered) {
+            if (queuedItem) {
+              if (!queuedItem.ackedChunks.includes(packet.chunkIndex)) {
+                queuedItem.ackedChunks.push(packet.chunkIndex);
+                queuedItem.ackedChunks.sort((a, b) => a - b);
+              }
+              if (queuedItem.ackedChunks.length >= queuedItem.totalChunks) {
+                queuedItem.state = DeliveryState.DELIVERED;
+                queuedItem.deliveredAtTick = tick;
+              } else {
+                queuedItem.nextChunkIndex = queuedItem.ackedChunks.length;
+                queuedItem.state = DeliveryState.PARTIAL;
+              }
+            }
+            side.events.push({
+              id: `ack-${packet.txCounter}-${tick}`,
+              tick,
+              type: 'ACK',
+              messageId: packet.messageId,
+              layer: packet.layer,
+              detail: `ACK confirmed #${packet.messageId} chunk ${packet.chunkIndex + 1}/${packet.totalChunks}`,
+            });
+          } else {
+            side.sender.retries += 1;
+            if (queuedItem && queuedItem.state !== DeliveryState.EXPIRED) {
+              queuedItem.state =
+                queuedItem.ackedChunks.length > 0 ? DeliveryState.PARTIAL : DeliveryState.QUEUED;
+              queuedItem.nextRetryTick =
+                tick + this.getRetryDelayTicks(queuedItem.blueprint.layer, queuedItem.attempts);
+            }
+            side.events.push({
+              id: `drop-ack-${packet.txCounter}-${tick}`,
+              tick,
+              type: 'DROP_ACK',
+              messageId: packet.messageId,
+              layer: packet.layer,
+              detail: `ACK lost returning from receiver for #${packet.messageId} (retry scheduled)`,
+            });
+          }
+        }
+      }
+    }
+
+    // 4. Start next transmission if window open and channel idle
+    if (!windowOpen || side.sender.inFlight || tick < side.busyUntilTick) {
+      return;
+    }
+
+    const candidates = side.sender.queue.filter(
+      (item) =>
+        (item.state === DeliveryState.QUEUED || item.state === DeliveryState.PARTIAL) &&
+        item.nextRetryTick <= tick &&
+        item.ackedChunks.length < item.totalChunks
     );
 
-    return {
-      policy: side.policy,
-      timeToFirstCriticalMs,
-      criticalDeliveredBeforeDeadline,
-      criticalTotal: l0Messages.length,
-      sosFullyDelivered,
-      sosTotal: sosAlerts.length,
-      usefulBytesDelivered,
-      totalBytesTransmitted: side.sender.totalBytesTransmitted,
-      averageAgeOfInformationMs,
-      undeliveredMessages,
-      totalMessages: queue.length,
-      retries: side.sender.retries,
-      duplicateTransmissions: side.receiver.duplicateEvents.length,
-      estimatedEnergyMj,
-      energyAssumptions: DEFAULT_ENERGY_ASSUMPTIONS,
+    if (candidates.length === 0) return;
+
+    let selected: QueuedMessage;
+    if (side.policy === 'FIFO') {
+      // Strictly creation/queue arrival order
+      candidates.sort((a, b) => {
+        if (a.blueprint.createdAtTick !== b.blueprint.createdAtTick) {
+          return a.blueprint.createdAtTick - b.blueprint.createdAtTick;
+        }
+        return a.blueprint.messageId - b.blueprint.messageId;
+      });
+      selected = candidates[0];
+    } else {
+      // Highest WindowWise priority score first; break ties by earliest deadline then messageId
+      candidates.sort((a, b) => {
+        if (b.lastScore !== a.lastScore) return b.lastScore - a.lastScore;
+        if (a.blueprint.deadlineTick !== b.blueprint.deadlineTick) {
+          return a.blueprint.deadlineTick - b.blueprint.deadlineTick;
+        }
+        return a.blueprint.messageId - b.blueprint.messageId;
+      });
+      selected = candidates[0];
+    }
+
+    // Determine next unacked chunk index
+    let chunkIdx = 0;
+    while (chunkIdx < selected.totalChunks && selected.ackedChunks.includes(chunkIdx)) {
+      chunkIdx++;
+    }
+    if (chunkIdx >= selected.totalChunks) {
+      selected.state = DeliveryState.DELIVERED;
+      selected.deliveredAtTick = tick;
+      return;
+    }
+
+    const chunks = side.rawChunksByMessageId.get(selected.blueprint.messageId) ?? [new Uint8Array(0)];
+    const payloadChunk = chunks[chunkIdx] ?? new Uint8Array(0);
+    const sizeBreakdown = calculatePacketSizeBreakdown(payloadChunk.length);
+
+    const frame: PacketFrame = {
+      messageId: selected.blueprint.messageId,
+      deviceId: selected.blueprint.deviceId,
+      layer: selected.blueprint.layer,
+      category: selected.blueprint.category,
+      chunkIndex: chunkIdx,
+      totalChunks: selected.totalChunks,
+      txCounter: side.txCounterSeq++,
+      sentAtTick: tick,
+      summary: selected.blueprint.summary,
+      payloadChunk,
+      sizeBreakdown,
     };
+
+    const bytesPerTick = Math.max(25, Math.round((this.config.linkBitrateBps / 8) * (this.config.tickMs / 1000)));
+    const txDurationTicks = Math.max(1, Math.ceil(sizeBreakdown.totalTransmittedBytes / bytesPerTick));
+
+    selected.state = DeliveryState.IN_FLIGHT;
+    selected.attempts += 1;
+    selected.lastAttemptTick = tick;
+    selected.nextChunkIndex = chunkIdx;
+
+    side.sender.inFlight = { packet: frame, sentAtTick: tick };
+    side.sender.totalBytesTransmitted += sizeBreakdown.totalTransmittedBytes;
+    side.lastPacket = frame;
+    side.busyUntilTick = tick + txDurationTicks;
+
+    side.events.push({
+      id: `tx-${frame.txCounter}-${tick}`,
+      tick,
+      type: 'TX',
+      messageId: frame.messageId,
+      layer: frame.layer,
+      detail: `${side.policy} sent ${frame.layer} #${frame.messageId} chunk ${chunkIdx + 1}/${frame.totalChunks} (${sizeBreakdown.totalTransmittedBytes}B)`,
+    });
   }
 
-  public getCombinedTimeline(): TimelineEvent[] {
-    return [
-      ...this.envEvents,
-      ...this.fifo.events,
-      ...this.windowwise.events,
-    ].sort((a, b) => a.tick - b.tick);
-  }
+  public computeMetrics(side: PolicySimulationSide): SimulationMetrics {
+    const queue = side.sender.queue;
+    const l0Items = queue.filter((q) => q.blueprint.layer === MessageLayer.L0);
+    const l1Items = queue.filter((q) => q.blueprint.layer === MessageLayer.L1);
+    const l2Items = queue.filter((q) => q.blueprint.layer === MessageLayer.L2);
 
-  public exportResultsToCsv(): string {
-    const fifoM = this.computeMetrics(this.fifo);
-    const wwM = this.computeMetrics(this.windowwise);
-    const lines: string[] = [
-      'Section,Metric,FIFO,WindowWise,Unit/Notes',
-      `Config,Scenario,${this.config.scenario},${this.config.scenario},SIMULATED`,
-      `Config,Seed,${this.config.seed},${this.config.seed},Deterministic PRNG`,
-      `Config,PacketLossRate,${this.config.packetLossRate},${this.config.packetLossRate},0..1`,
-      `Config,AckLossRate,${this.config.ackLossRate},${this.config.ackLossRate},0..1`,
-      `Config,RetryProfile,${this.config.retryProfile},${this.config.retryProfile},Stop-and-wait`,
-      `Metrics,TimeToFirstCritical,${fifoM.timeToFirstCriticalMs ?? 'NEVER'},${wwM.timeToFirstCriticalMs ?? 'NEVER'},ms`,
-      `Metrics,CriticalBeforeDeadline,${fifoM.criticalDeliveredBeforeDeadline}/${fifoM.criticalTotal},${wwM.criticalDeliveredBeforeDeadline}/${wwM.criticalTotal},count`,
-      `Metrics,UsefulBytesDelivered,${fifoM.usefulBytesDelivered},${wwM.usefulBytesDelivered},bytes`,
-      `Metrics,TotalBytesTransmitted,${fifoM.totalBytesTransmitted},${wwM.totalBytesTransmitted},bytes`,
-      `Metrics,AverageAoI,${fifoM.averageAgeOfInformationMs ?? 'N/A'},${wwM.averageAgeOfInformationMs ?? 'N/A'},ms`,
-      `Metrics,UndeliveredMessages,${fifoM.undeliveredMessages},${wwM.undeliveredMessages},count`,
-      `Metrics,Retries,${fifoM.retries},${wwM.retries},count`,
-      `Metrics,DuplicateTransmissions,${fifoM.duplicateTransmissions},${wwM.duplicateTransmissions},count`,
-      `Metrics,EstimatedEnergy,${fifoM.estimatedEnergyMj},${wwM.estimatedEnergyMj},mJ (analytical model)`,
-    ];
-    return lines.join('\n');
+    const l0DeliveredItems = l0Items.filter((q) => q.state === DeliveryState.DELIVERED);
+    const l0Latencies = l0DeliveredItems
+      .filter((q) => q.deliveredAtTick !== null)
+      .map((q) => Math.max(0, (q.deliveredAtTick ?? 0) - q.blueprint.createdAtTick));
+
+    const l0MeanLatencyTicks =
+      l0Latencies.length > 0
+        ? Number((l0Latencies.reduce((a, b) => a + b, 0) / l0Latencies.length).toFixed(1))
+        : null;
+
+    const l0DeliveryRatePct =
+      l0Items.length > 0
+        ? Number(((l0DeliveredItems.length / l0Items.length) * 100).toFixed(1))
+        : 100;
+
+    // Critical bytes share = bytes from L0 + L1 accepted messages relative to total transmitted bytes
+    let criticalBytes = 0;
+    for (const q of queue) {
+      if (q.blueprint.layer === MessageLayer.L0 || q.blueprint.layer === MessageLayer.L1) {
+        const chunks = side.rawChunksByMessageId.get(q.blueprint.messageId) ?? [];
+        for (const cIdx of q.ackedChunks) {
+          const b = calculatePacketSizeBreakdown((chunks[cIdx] ?? new Uint8Array(0)).length);
+          criticalBytes += b.totalTransmittedBytes;
+        }
+      }
+    }
+    const criticalBytesSharePct =
+      side.sender.totalBytesTransmitted > 0
+        ? Number(
+            Math.min(100, (criticalBytes / side.sender.totalBytesTransmitted) * 100).toFixed(1)
+          )
+        : 0;
+
+    return {
+      totalMessages: queue.length,
+      deliveredMessages: queue.filter((q) => q.state === DeliveryState.DELIVERED).length,
+      l0Total: l0Items.length,
+      l0Delivered: l0DeliveredItems.length,
+      l0DeliveryRatePct,
+      l0MeanLatencyTicks,
+      l1Total: l1Items.length,
+      l1Delivered: l1Items.filter((q) => q.state === DeliveryState.DELIVERED).length,
+      l2Total: l2Items.length,
+      l2Delivered: l2Items.filter((q) => q.state === DeliveryState.DELIVERED).length,
+      expiredCount: queue.filter((q) => q.state === DeliveryState.EXPIRED).length,
+      l0ExpiredCount: l0Items.filter((q) => q.state === DeliveryState.EXPIRED).length,
+      retries: side.sender.retries,
+      duplicates: side.receiver.duplicateEvents.length,
+      totalBytesTransmitted: side.sender.totalBytesTransmitted,
+      criticalBytesSharePct,
+      acksReceived: side.receiver.ackHistory.filter((a) => a.deliveredToSender).length,
+    };
   }
 }

@@ -226,7 +226,7 @@ export const SystemOverviewPage: React.FC<SystemOverviewPageProps> = ({
               {acceptedMessages.length} Accepted
             </div>
             <div className="mt-1 font-mono text-xs text-slate-600 tabular-nums">
-              {receiver.duplicateEvents.length} duplicates blocked
+              {receiver.duplicateEvents.length} duplicates · {receiver.rejectedPackets.length} rejected
             </div>
             <div className="mt-2 text-xs text-slate-500">
               {receiver.ackHistory.length} ACKs sent
@@ -463,6 +463,75 @@ export const SystemOverviewPage: React.FC<SystemOverviewPageProps> = ({
                     </td>
                   </tr>
                 ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Rejected Packets & Lost Return ACKs */}
+      <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-6 py-4">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-950">
+              Rejected Packets &amp; Lost Return ACKs ({selectedPolicy})
+            </h2>
+            <p className="text-xs text-slate-500">
+              Corrupted or invalid wire frames rejected before storage, plus return ACKs dropped before reaching the sender.
+            </p>
+          </div>
+          <span className="font-mono text-xs text-slate-600 tabular-nums">
+            {receiver.rejectedPackets.length} rejected frames ·{' '}
+            {receiver.ackHistory.filter((a) => !a.deliveredToSender).length} unverified ACKs
+          </span>
+        </div>
+        <div className="max-h-56 overflow-x-auto overflow-y-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+              <tr>
+                <th className="px-4 py-2.5 font-semibold">Time</th>
+                <th className="px-4 py-2.5 font-semibold">Type</th>
+                <th className="px-4 py-2.5 font-semibold">Packet Identifier</th>
+                <th className="px-4 py-2.5 font-semibold">Reason / Outcome</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {receiver.rejectedPackets.length === 0 &&
+              receiver.ackHistory.filter((a) => !a.deliveredToSender).length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="px-4 py-6 text-center text-slate-500">
+                    No corrupted frames rejected or return ACKs lost yet.
+                  </td>
+                </tr>
+              ) : (
+                <>
+                  {[...receiver.rejectedPackets].reverse().map((rej, idx) => (
+                    <tr key={`rej-${idx}`} className="bg-red-50/40">
+                      <td className="px-4 py-2 font-mono tabular-nums">{(rej.tick * 0.1).toFixed(1)}s</td>
+                      <td className="px-4 py-2 font-mono font-semibold text-red-700">REJECTED PACKET</td>
+                      <td className="px-4 py-2 font-mono">
+                        Dev #{rej.deviceId} · #{rej.messageId} · chunk {rej.chunkIndex + 1} · tx#{rej.txCounter}
+                      </td>
+                      <td className="px-4 py-2 text-red-800">{rej.reason}</td>
+                    </tr>
+                  ))}
+                  {[...receiver.ackHistory]
+                    .filter((a) => !a.deliveredToSender)
+                    .reverse()
+                    .slice(0, 15)
+                    .map((ack, idx) => (
+                      <tr key={`lost-ack-${idx}`} className="hover:bg-slate-50">
+                        <td className="px-4 py-2 font-mono tabular-nums">{(ack.tick * 0.1).toFixed(1)}s</td>
+                        <td className="px-4 py-2 font-mono font-semibold text-amber-700">ACK UNVERIFIED</td>
+                        <td className="px-4 py-2 font-mono">
+                          {ack.layer} #{ack.messageId} · chunk {ack.chunkIndex + 1} · tx#{ack.txCounter}
+                        </td>
+                        <td className="px-4 py-2 text-slate-600">
+                          Receiver stored payload and issued ACK, but return ACK did not reach sender (retry pending).
+                        </td>
+                      </tr>
+                    ))}
+                </>
               )}
             </tbody>
           </table>

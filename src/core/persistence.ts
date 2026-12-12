@@ -1,219 +1,201 @@
+import { chunkPayloadBytes } from './packet';
 import { DualExperimentEngine, PolicySimulationSide } from './simulationEngine';
 import {
   AcceptedMessageRecord,
-  AckHistoryEntry,
-  DuplicatePacketEvent,
+  AckEvent,
+  EnvironmentEvent,
   GeneratedMessageBlueprint,
-  NetworkWindow,
-  QueuedMessageState,
-  ReceiverCommand,
-  RejectedPacketEvent,
+  PacketFrame,
+  QueuedMessage,
   SensorReading,
+  SideEvent,
   SimulationConfig,
-  SupersededAuditEntry,
-  TimelineEvent,
+  WindowSlot,
 } from './types';
 
-export const STORAGE_KEY = 'windowwise_phase1_snapshot_v2';
+function bytesToBase64(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString('base64');
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  return new Uint8Array(Buffer.from(b64, 'base64'));
+}
 
 interface SerializedBlueprint extends Omit<GeneratedMessageBlueprint, 'payloadBytes'> {
-  payloadBytes: number[];
+  payloadBase64: string;
 }
 
-interface SerializedQueuedState extends Omit<QueuedMessageState, 'blueprint'> {
-  blueprint: SerializedBlueprint;
+interface SerializedPacketFrame extends Omit<PacketFrame, 'payloadChunk'> {
+  payloadChunkBase64: string;
 }
 
-interface SerializedSideSnapshot {
-  queue: SerializedQueuedState[];
-  supersededAudit: SupersededAuditEntry[];
-  txCounterSeq: number;
-  totalBytesTransmitted: number;
+interface SerializedSide {
+  policy: PolicySimulationSide['policy'];
+  queue: Array<
+    Omit<QueuedMessage, 'blueprint'> & {
+      blueprint: SerializedBlueprint;
+    }
+  >;
+  inFlight: { packet: SerializedPacketFrame; sentAtTick: number } | null;
   retries: number;
-  activeTxTicks: number;
-  activeRxWaitTicks: number;
-  idleTicks: number;
-  receivedCommands: ReceiverCommand[];
-  lastSelectedMessageId: number | null;
-  activeThresholdOverride: number | null;
-  events: TimelineEvent[];
-  acceptedKeys: string[];
-  acceptedMessages: AcceptedMessageRecord[];
-  duplicateEvents: DuplicatePacketEvent[];
-  rejectedPackets: RejectedPacketEvent[];
-  ackHistory: AckHistoryEntry[];
-  issuedCommands: ReceiverCommand[];
+  totalBytesTransmitted: number;
+  acceptedMessages: Array<[number, AcceptedMessageRecord]>;
+  duplicateEvents: PolicySimulationSide['receiver']['duplicateEvents'];
+  ackHistory: AckEvent[];
+  events: SideEvent[];
+  lastPacket: SerializedPacketFrame | null;
+  txCounterSeq: number;
+  busyUntilTick: number;
 }
 
 export interface PersistedExperimentSnapshot {
-  version: 1;
-  savedAtIso: string;
   config: SimulationConfig;
   currentTick: number;
-  manualWindows: NetworkWindow[];
-  customWindows?: NetworkWindow[];
-  customReadings?: SensorReading[];
+  manualActiveWindow: WindowSlot | null;
+  seededWindows: WindowSlot[];
+  manualWindowsHistory: WindowSlot[];
   injectedMessages: SerializedBlueprint[];
-  envEvents: TimelineEvent[];
-  fifo: SerializedSideSnapshot;
-  windowwise: SerializedSideSnapshot;
+  envEvents: EnvironmentEvent[];
+  environmentMessages: SerializedBlueprint[];
+  environmentReadings: SensorReading[];
+  fifo: SerializedSide;
+  windowwise: SerializedSide;
 }
 
 function serializeBlueprint(bp: GeneratedMessageBlueprint): SerializedBlueprint {
+  const { payloadBytes, ...rest } = bp;
   return {
-    ...bp,
-    payloadBytes: Array.from(bp.payloadBytes),
+    ...rest,
+    payloadBase64: bytesToBase64(payloadBytes),
   };
 }
 
-function deserializeBlueprint(bp: SerializedBlueprint): GeneratedMessageBlueprint {
+function restoreBlueprint(s: SerializedBlueprint): GeneratedMessageBlueprint {
+  const { payloadBase64, ...rest } = s;
   return {
-    ...bp,
-    payloadBytes: new Uint8Array(bp.payloadBytes),
+    ...rest,
+    payloadBytes: base64ToBytes(payloadBase64),
   };
 }
 
-function serializeSide(side: PolicySimulationSide): SerializedSideSnapshot {
+function serializePacket(p: PacketFrame): SerializedPacketFrame {
+  const { payloadChunk, ...rest } = p;
   return {
+    ...rest,
+    payloadChunkBase64: bytesToBase64(payloadChunk),
+  };
+}
+
+function restorePacket(s: SerializedPacketFrame): PacketFrame {
+  const { payloadChunkBase64, ...rest } = s;
+  return {
+    ...rest,
+    payloadChunk: base64ToBytes(payloadChunkBase64),
+  };
+}
+
+function serializeSide(side: PolicySimulationSide): SerializedSide {
+  return {
+    policy: side.policy,
     queue: side.sender.queue.map((q) => ({
       ...q,
+      ackedChunks: [...q.ackedChunks],
+      sentChunksPendingAck: [...q.sentChunksPendingAck],
+      scoreBreakdown: q.scoreBreakdown ? { ...q.scoreBreakdown } : null,
       blueprint: serializeBlueprint(q.blueprint),
     })),
-    supersededAudit: side.sender.supersededAudit,
-    txCounterSeq: side.sender.txCounterSeq,
-    totalBytesTransmitted: side.sender.totalBytesTransmitted,
+    inFlight: side.sender.inFlight
+      ? {
+          packet: serializePacket(side.sender.inFlight.packet),
+          sentAtTick: side.sender.inFlight.sentAtTick,
+        }
+      : null,
     retries: side.sender.retries,
-    activeTxTicks: side.sender.activeTxTicks,
-    activeRxWaitTicks: side.sender.activeRxWaitTicks,
-    idleTicks: side.sender.idleTicks,
-    receivedCommands: side.sender.receivedCommands,
-    lastSelectedMessageId: side.sender.lastSelectedMessageId,
-    activeThresholdOverride: side.sender.activeThresholdOverride,
-    events: side.events,
-    acceptedKeys: side.receiver.getAcceptedUniqueKeys(),
-    acceptedMessages: Array.from(side.receiver.acceptedMessages.values()),
-    duplicateEvents: side.receiver.duplicateEvents,
-    rejectedPackets: side.receiver.rejectedPackets,
-    ackHistory: side.receiver.ackHistory,
-    issuedCommands: side.receiver.issuedCommands,
+    totalBytesTransmitted: side.sender.totalBytesTransmitted,
+    acceptedMessages: Array.from(side.receiver.acceptedMessages.entries()).map(([id, rec]) => [
+      id,
+      { ...rec, receivedChunks: [...rec.receivedChunks] },
+    ]),
+    duplicateEvents: side.receiver.duplicateEvents.map((d) => ({ ...d })),
+    ackHistory: side.receiver.ackHistory.map((a) => ({ ...a })),
+    events: side.events.map((e) => ({ ...e })),
+    lastPacket: side.lastPacket ? serializePacket(side.lastPacket) : null,
+    txCounterSeq: side.txCounterSeq,
+    busyUntilTick: side.busyUntilTick,
   };
 }
 
-function restoreSide(side: PolicySimulationSide, snap: SerializedSideSnapshot): void {
-  side.sender.queue = snap.queue.map((q) => ({
+function restoreSide(s: SerializedSide, target: PolicySimulationSide): void {
+  target.policy = s.policy;
+  target.sender.queue = s.queue.map((q) => ({
     ...q,
-    blueprint: deserializeBlueprint(q.blueprint),
+    ackedChunks: [...q.ackedChunks],
+    sentChunksPendingAck: [...q.sentChunksPendingAck],
+    scoreBreakdown: q.scoreBreakdown ? { ...q.scoreBreakdown } : null,
+    blueprint: restoreBlueprint(q.blueprint),
   }));
-  side.sender.supersededAudit = snap.supersededAudit ?? [];
-  side.sender.txCounterSeq = snap.txCounterSeq ?? 0;
-  side.sender.totalBytesTransmitted = snap.totalBytesTransmitted ?? 0;
-  side.sender.retries = snap.retries ?? 0;
-  side.sender.activeTxTicks = snap.activeTxTicks ?? 0;
-  side.sender.activeRxWaitTicks = snap.activeRxWaitTicks ?? 0;
-  side.sender.idleTicks = snap.idleTicks ?? 0;
-  side.sender.receivedCommands = snap.receivedCommands ?? [];
-  side.sender.lastSelectedMessageId = snap.lastSelectedMessageId ?? null;
-  side.sender.activeThresholdOverride = snap.activeThresholdOverride ?? null;
-  side.events.splice(0, side.events.length, ...(snap.events ?? []));
-
-  // Restore receiver accepted identifiers to prevent duplicate storage after refresh
-  const keySet = new Set<string>(snap.acceptedKeys ?? []);
-  (side.receiver as unknown as { acceptedChunkKeys: Set<string> }).acceptedChunkKeys = keySet;
-  side.receiver.acceptedMessages = new Map(
-    (snap.acceptedMessages ?? []).map((m) => [m.messageId, m])
+  target.sender.inFlight = s.inFlight
+    ? {
+        packet: restorePacket(s.inFlight.packet),
+        sentAtTick: s.inFlight.sentAtTick,
+      }
+    : null;
+  target.sender.retries = s.retries;
+  target.sender.totalBytesTransmitted = s.totalBytesTransmitted;
+  target.receiver.acceptedMessages = new Map(
+    s.acceptedMessages.map(([id, rec]) => [
+      id,
+      { ...rec, receivedChunks: [...rec.receivedChunks] },
+    ])
   );
-  side.receiver.duplicateEvents = snap.duplicateEvents ?? [];
-  side.receiver.rejectedPackets = snap.rejectedPackets ?? [];
-  side.receiver.ackHistory = snap.ackHistory ?? [];
-  side.receiver.issuedCommands = snap.issuedCommands ?? [];
+  target.receiver.duplicateEvents = s.duplicateEvents.map((d) => ({ ...d }));
+  target.receiver.ackHistory = s.ackHistory.map((a) => ({ ...a }));
+  target.events = s.events.map((e) => ({ ...e }));
+  target.lastPacket = s.lastPacket ? restorePacket(s.lastPacket) : null;
+  target.txCounterSeq = s.txCounterSeq;
+  target.busyUntilTick = s.busyUntilTick;
+  target.rawChunksByMessageId.clear();
+  for (const q of target.sender.queue) {
+    target.rawChunksByMessageId.set(
+      q.blueprint.messageId,
+      chunkPayloadBytes(q.blueprint.payloadBytes)
+    );
+  }
 }
 
-export function serializeEngineSnapshot(engine: DualExperimentEngine): PersistedExperimentSnapshot {
+export function serializeEngineSnapshot(
+  engine: DualExperimentEngine
+): PersistedExperimentSnapshot {
   return {
-    version: 1,
-    savedAtIso: new Date().toISOString(),
     config: engine.config,
     currentTick: engine.currentTick,
-    manualWindows: engine.manualWindows,
-    customWindows: engine.customWindows ?? undefined,
-    customReadings: engine.customReadings ?? undefined,
+    manualActiveWindow: engine.manualActiveWindow,
+    seededWindows: engine.seededWindows,
+    manualWindowsHistory: engine.manualWindowsHistory,
     injectedMessages: engine.injectedMessages.map(serializeBlueprint),
     envEvents: engine.envEvents,
+    environmentMessages: engine.environment.messages.map(serializeBlueprint),
+    environmentReadings: engine.environment.readings,
     fifo: serializeSide(engine.fifo),
     windowwise: serializeSide(engine.windowwise),
   };
 }
 
-export function restoreEngineFromSnapshot(snap: PersistedExperimentSnapshot): DualExperimentEngine {
-  const engine = new DualExperimentEngine(snap.config);
-  if (snap.customWindows) {
-    engine.customWindows = snap.customWindows;
-    engine.environment.windows = snap.customWindows;
-  }
-  if (snap.customReadings) {
-    engine.customReadings = snap.customReadings;
-    engine.environment.readings = snap.customReadings;
-  }
-  engine.currentTick = snap.currentTick;
-  engine.manualWindows = snap.manualWindows ?? [];
-  engine.injectedMessages = (snap.injectedMessages ?? []).map(deserializeBlueprint);
-  engine.envEvents = snap.envEvents ?? [];
-
-  // Re-index all blueprints
-  const map = (engine as unknown as { blueprintById: Map<number, GeneratedMessageBlueprint> }).blueprintById;
-  for (const msg of engine.environment.messages) {
-    map.set(msg.messageId, msg);
-  }
-  for (const msg of engine.injectedMessages) {
-    map.set(msg.messageId, msg);
-  }
-
-  restoreSide(engine.fifo, snap.fifo);
-  restoreSide(engine.windowwise, snap.windowwise);
+export function restoreEngineFromSnapshot(
+  snapshot: PersistedExperimentSnapshot
+): DualExperimentEngine {
+  const engine = new DualExperimentEngine(snapshot.config);
+  engine.currentTick = snapshot.currentTick;
+  engine.manualActiveWindow = snapshot.manualActiveWindow;
+  engine.seededWindows = snapshot.seededWindows;
+  engine.manualWindowsHistory = snapshot.manualWindowsHistory;
+  engine.injectedMessages = snapshot.injectedMessages.map(restoreBlueprint);
+  engine.envEvents = snapshot.envEvents;
+  engine.environment = {
+    messages: snapshot.environmentMessages.map(restoreBlueprint),
+    readings: snapshot.environmentReadings,
+  };
+  restoreSide(snapshot.fifo, engine.fifo);
+  restoreSide(snapshot.windowwise, engine.windowwise);
   return engine;
-}
-
-export interface StorageAdapter {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem(key: string): void;
-}
-
-export function saveExperimentToStorage(
-  engine: DualExperimentEngine,
-  storage: StorageAdapter | undefined = typeof window !== 'undefined' ? window.localStorage : undefined
-): boolean {
-  if (!storage) return false;
-  try {
-    const payload = JSON.stringify(serializeEngineSnapshot(engine));
-    storage.setItem(STORAGE_KEY, payload);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function loadExperimentFromStorage(
-  storage: StorageAdapter | undefined = typeof window !== 'undefined' ? window.localStorage : undefined
-): DualExperimentEngine | null {
-  if (!storage) return null;
-  try {
-    const raw = storage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as PersistedExperimentSnapshot;
-    if (!parsed || parsed.version !== 1 || !parsed.config) return null;
-    return restoreEngineFromSnapshot(parsed);
-  } catch {
-    return null;
-  }
-}
-
-export function clearExperimentStorage(
-  storage: StorageAdapter | undefined = typeof window !== 'undefined' ? window.localStorage : undefined
-): void {
-  try {
-    storage?.removeItem(STORAGE_KEY);
-  } catch {
-    // ignore storage errors
-  }
 }
